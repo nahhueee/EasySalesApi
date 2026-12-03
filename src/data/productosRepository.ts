@@ -85,8 +85,11 @@ class ProductosRepository{
 
         try {
              //Obtengo la query segun los filtros
-            let { query: queryRegistros, params: paramsRegistros } = await ObtenerQuery(filtros,false);
-            let { query: queryTotal, params: paramsTotal } = await ObtenerQuery(filtros,true);
+            // PR A (handoff_filtros_export_productos_v2.md §4.2): la lista default se resuelve
+            // una sola vez y se pasa a las dos queries (proyección de lista y ultimoCambioPrecio).
+            const idListaDefault = await GetIdListaDefault(connection);
+            let { query: queryRegistros, params: paramsRegistros } = await ObtenerQuery(filtros,false,idListaDefault);
+            let { query: queryTotal, params: paramsTotal } = await ObtenerQuery(filtros,true,idListaDefault);
 
             //Obtengo la lista de registros y el total
             const [rows] = await connection.query(queryRegistros, paramsRegistros);
@@ -145,6 +148,10 @@ class ProductosRepository{
         // subtitulo de grupo del PDF de pedido. Mismo criterio que las anteriores: no forma
         // parte del modelo Producto, se agrega suelta.
         (producto as any).proveedorTelefono = row['proveedorTelefono'];
+        // PR A (handoff_filtros_export_productos_v2.md §4.2): proyección de lista. Solo vienen
+        // de ObtenerQuery; en las demás consultas que usan CompletarObjeto quedan undefined.
+        (producto as any).fallbackPrecio = row['fallbackPrecio'];
+        (producto as any).ultimoCambioPrecio = row['ultimoCambioPrecio'];
 
         return producto;
     }
@@ -1220,7 +1227,20 @@ const COLUMNAS_ORDEN: Record<string, string> = {
     costo: 'costo', precio: 'precio', vencimiento: 'vencimiento', faltante: 'faltante',
 };
 
-async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<{query:string, params:any[]}>{
+// Número finito o null (campos numéricos nuevos del filtro de productos, PR A).
+function NumeroONull(v:any): number | null {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+}
+
+// 'YYYY-MM-DD' válida o null: un formato inválido se ignora (no 500), §4.1 del handoff.
+function FechaONull(v:any): string | null {
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return null;
+    return moment(v, 'YYYY-MM-DD', true).isValid() ? v : null;
+}
+
+async function ObtenerQuery(filtros:any,esTotal:boolean,idListaDefault:number):Promise<{query:string, params:any[]}>{
     try {
         //#region VARIABLES
         let query:string;
@@ -1286,21 +1306,80 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<{query:string, 
         // estadoStock (PR A0, handoff_faltantes_pedido_proveedor.md): compone por AND
         // con `faltantes` — 'sin' = crítico (sin stock), 'con' = alerta (queda algo pero
         // está en o por debajo del punto de pedido). 'todos' o ausente no agrega nada.
+        // PR A (D5, handoff_filtros_export_productos_v2.md): 'con'/'sin' excluyen los productos
+        // "solo precio" (no controlan stock). Con `faltantes` no cambia nada: ya exige soloPrecio = 0.
         if (filtros.estadoStock === 'con')
-            filtro += " AND p.cantidad > 0";
+            filtro += " AND p.cantidad > 0 AND p.soloPrecio = 0";
         else if (filtros.estadoStock === 'sin')
-            filtro += " AND p.cantidad <= 0";
+            filtro += " AND p.cantidad <= 0 AND p.soloPrecio = 0";
 
         // sinProveedor (PR A0): productos sin proveedor asignado.
         if (filtros.sinProveedor === true)
             filtro += " AND p.idProveedor IS NULL";
+
+        // ── PR A (handoff_filtros_export_productos_v2.md §4.1/§4.2) ──
+        // Todos opcionales: si no vienen, la query es la misma de antes (CA-01).
+
+        // Categorías multi. "Sin asignar" (id 1) es todo producto cuya categoría no existe: la pantalla lo
+        // muestra así porque el LEFT JOIN de abajo (c.id <> 1) no trae nombre. Incluye idCategoria 0 (lo que
+        // guardan el alta y la modificación sin categoría), NULL y categorías borradas (D34, CA-04b).
+        if (Array.isArray(filtros.idCategorias)) {
+            const idsCat = filtros.idCategorias.map(Number).filter((n:number) => Number.isFinite(n));
+            if (idsCat.length > 0) {
+                const marcas = idsCat.map(() => '?').join(',');
+                filtro += idsCat.includes(1)
+                    ? ` AND (p.idCategoria IN (${marcas}) OR p.idCategoria IS NULL
+                             OR NOT EXISTS (SELECT 1 FROM categorias cs WHERE cs.id = p.idCategoria AND cs.id <> 1))`
+                    : ` AND p.idCategoria IN (${marcas})`;
+                params.push(...idsCat);
+            }
+        }
+
+        if (filtros.soloPrecio === 'si')
+            filtro += " AND p.soloPrecio = 1";
+        else if (filtros.soloPrecio === 'no')
+            filtro += " AND p.soloPrecio = 0";
+
+        if (filtros.sinImagen === true)
+            filtro += " AND (p.imagen IS NULL OR p.imagen = '')";
+
+        // Proyección de lista (D1/D7): mismo criterio que ResolverPreciosLista (lo que cobra la
+        // caja). Con la default no hay JOIN y el precio es productos.precio.
+        const idListaEfectiva = NumeroONull(filtros.idLista) ?? idListaDefault;
+        const usarLista = idListaEfectiva !== idListaDefault;
+        const exprPrecio = usarLista ? "COALESCE(pp.precio, p.precio)" : "p.precio";
+
+        // Con la default se ignora (§4.1).
+        if (usarLista && filtros.sinPrecioEnLista === true)
+            filtro += " AND pp.idProducto IS NULL";
+
+        const precioDesde = NumeroONull(filtros.precioDesde);
+        if (precioDesde !== null) {
+            filtro += ` AND ${exprPrecio} >= ?`;
+            params.push(precioDesde);
+        }
+        const precioHasta = NumeroONull(filtros.precioHasta);
+        if (precioHasta !== null) {
+            filtro += ` AND ${exprPrecio} <= ?`;
+            params.push(precioHasta);
+        }
+
+        // Correlacionada por producto + lista para usar idx_historial_producto_lista_fecha
+        // (no GROUP BY del historial filtrado por fecha, §3). Sin historial en la lista = aparece (D7).
+        const sinCambioDesde = FechaONull(filtros.sinCambioDesde);
+        if (sinCambioDesde !== null) {
+            filtro += " AND NOT EXISTS (SELECT 1 FROM producto_precio_historial h WHERE h.idProducto = p.id AND h.idLista = ? AND h.fecha >= ?)";
+            params.push(idListaEfectiva, sinCambioDesde);
+        }
 
         // #endregion
 
         // #region ORDENAMIENTO
         const direccion = filtros.direccion != null && filtros.direccion.toString().toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
         if (filtros.orden != null && filtros.orden != "" && COLUMNAS_ORDEN[filtros.orden]){
-            orden += " ORDER BY p." + COLUMNAS_ORDEN[filtros.orden] + " " + direccion;
+            // 'precio' ordena por el precio proyectado (§4.2); el resto, por la columna de productos.
+            const columnaOrden = filtros.orden === 'precio' ? exprPrecio : "p." + COLUMNAS_ORDEN[filtros.orden];
+            orden += " ORDER BY " + columnaOrden + " " + direccion;
         }else if(filtros.vencimientos != null && filtros.vencimientos == true){
             orden += " ORDER BY p.vencimiento ASC";
         }
@@ -1326,19 +1405,40 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<{query:string, 
             }
         }
 
+        // Columnas: en la query de filas, p.* va primero y los alias proyectados después, así
+        // `precio`/`tipoPrecio` de la lista pisan a los de productos en la fila (mysql2 se queda
+        // con la última columna de igual nombre; lo cubre CA-08). En el COUNT solo p.id: una tabla
+        // derivada no admite columnas duplicadas y ultimoCambioPrecio no hace falta para contar.
+        const paramsSelect:any[] = [];
+        let columnas:string;
+        if (esTotal) {
+            columnas = " SELECT p.id ";
+        } else {
+            columnas = " SELECT p.*, c.nombre AS categoriaNombre, c.color AS categoriaColor, pr.nombre AS proveedorNombre, pr.telefono AS proveedorTelefono, " +
+                (usarLista
+                    ? " COALESCE(pp.precio, p.precio) AS precio, COALESCE(pp.tipoPrecio, p.tipoPrecio) AS tipoPrecio, (pp.idProducto IS NULL) AS fallbackPrecio, "
+                    : " 0 AS fallbackPrecio, ") +
+                " (SELECT MAX(h.fecha) FROM producto_precio_historial h WHERE h.idProducto = p.id AND h.idLista = ?) AS ultimoCambioPrecio ";
+            paramsSelect.push(idListaEfectiva);
+        }
+        const joinLista = usarLista ? " LEFT JOIN productos_precios pp ON pp.idProducto = p.id AND pp.idLista = ? " : "";
+        const paramsJoin = usarLista ? [idListaEfectiva] : [];
+
         //Arma la Query con el paginado y los filtros correspondientes
         query = count +
-                " SELECT p.*, c.nombre AS categoriaNombre, c.color AS categoriaColor, pr.nombre AS proveedorNombre, pr.telefono AS proveedorTelefono " +
+                columnas +
                 " FROM productos p " +
                 " LEFT JOIN categorias c ON c.id = p.idCategoria AND c.id <> 1 " +
                 " LEFT JOIN proveedores pr ON pr.id = p.idProveedor " +
+                joinLista +
                 " WHERE p.id <> 1 AND p.fechaBaja IS NULL " +
                 filtro +
                 orden +
                 paginado +
                 endCount;
 
-        return {query, params};
+        // Orden de los "?" en el SQL: SELECT → JOIN de lista → WHERE/ORDER/LIMIT.
+        return {query, params: [...paramsSelect, ...paramsJoin, ...params]};
 
     } catch (error) {
         throw error;

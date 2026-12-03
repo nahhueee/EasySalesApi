@@ -5,7 +5,7 @@ import { ProductosProveedoresRepo } from '../data/productosProveedoresRepository
 import { ImportacionCostosRepo } from '../data/importacionCostosRepository';
 import {Router, Request, Response} from 'express';
 import logger from '../logger/loggerGeneral';
-import { ExportProductosServ, ExportLimiteExcedidoError } from '../services/exportProductosService';
+import { ExportProductosServ, ExportLimiteExcedidoError, ExportInvalidoError } from '../services/exportProductosService';
 import { datosAuditoria, auditoriaDesdeRequest } from '../utils/auditoria';
 import { StockRepo } from '../data/stockRepository';
 const router : Router  = Router();
@@ -118,28 +118,20 @@ router.post('/buscar-productos', async (req:Request, res:Response) => {
 // fuerza sinPaginacion server-side, no confía en pagina/tamanioPagina del front.
 router.post('/exportar', async (req:Request, res:Response) => {
     try{
-        const { filtro, formato, plantilla } = req.body;
+        const { filtro, formato, plantilla, opciones } = req.body;
 
-        const resultado = await ExportProductosServ.exportar(plantilla, formato, filtro);
-
-        const { usuarioId, puestoId } = datosAuditoria(req);
+        // El rol (costos del listado completo) y la auditoría salen del request, no del body (D9).
+        const resultado = await ExportProductosServ.exportar(plantilla, formato, filtro, opciones, auditoriaDesdeRequest(req));
 
         logger.info(`Export de productos: plantilla=${plantilla} formato=${formato} filas=${resultado.filas} duracionMs=${resultado.duracionMs}`);
 
-        res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `attachment; filename="pedido_${new Date().toISOString().slice(0, 10)}.pdf"`);
+        res.setHeader('Content-Type', resultado.contentType);
+        res.setHeader('Content-Disposition', `attachment; filename="${resultado.nombreArchivo}"`);
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
         res.send(resultado.buffer);
 
     } catch(error:any){
-        if (error instanceof ExportLimiteExcedidoError) {
-            res.status(400).send(error.message);
-            return;
-        }
-        if (typeof error?.message === 'string' && error.message.startsWith('Plantilla de exportación inválida')) {
-            res.status(400).send(error.message);
-            return;
-        }
-        if (typeof error?.message === 'string' && error.message.startsWith('Formato de exportación inválido')) {
+        if (error instanceof ExportLimiteExcedidoError || error instanceof ExportInvalidoError) {
             res.status(400).send(error.message);
             return;
         }

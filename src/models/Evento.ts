@@ -14,7 +14,8 @@ export type AccionEvento =
     | 'USUARIO_BAJA' | 'USUARIO_ELIMINAR'
     | 'STOCK_AJUSTE' | 'STOCK_INGRESO'
     | 'PARAMETROS_COMERCIO_ACTUALIZAR' | 'PARAMETROS_COMERCIO_IMPORTAR'
-    | 'PEDIDO_CREAR' | 'PEDIDO_EDITAR' | 'PEDIDO_ESTADO' | 'PEDIDO_CANCELAR' | 'PEDIDO_ENTREGAR'|'PEDIDO_PAGO'|'PEDIDO_PAGO_ANULAR';
+    | 'PEDIDO_CREAR' | 'PEDIDO_EDITAR' | 'PEDIDO_ESTADO' | 'PEDIDO_CANCELAR' | 'PEDIDO_ENTREGAR'|'PEDIDO_PAGO'|'PEDIDO_PAGO_ANULAR'
+    | 'PRODUCTOS_EXPORTAR'; // handoff_filtros_export_productos_v2.md §4.3
 
 export type EntidadEvento =
     | 'ventas' | 'notas_credito' | 'cajas' | 'cajas_movimientos'
