@@ -219,6 +219,15 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<{query:string, 
             filtro += " AND c.id = ? ";
             params.push(filtros.idCliente);
         }
+        // Estado de cuenta (handoff_migracion_pantallas_estandar.md D2): saldo actual = el del último movimiento,
+        // mismo criterio que el SELECT del listado. El consumidor final (id 1) solo aparece en "todos".
+        // Ausente, 'todos' o un valor desconocido: sin filtro.
+        const saldoActual = "ROUND((SELECT saldo FROM cuenta_corriente_movimientos WHERE idCliente = c.id ORDER BY id DESC LIMIT 1), 2)";
+        switch (filtros.estadoCuenta) {
+            case 'deuda':   filtro += ` AND c.id <> 1 AND ${saldoActual} > 0 `; break;
+            case 'a_favor': filtro += ` AND c.id <> 1 AND ${saldoActual} < 0 `; break;
+            case 'al_dia':  filtro += ` AND c.id <> 1 AND COALESCE(${saldoActual}, 0) = 0 `; break;
+        }
         // #endregion
 
         if (esTotal)
