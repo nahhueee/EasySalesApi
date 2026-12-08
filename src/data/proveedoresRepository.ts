@@ -228,6 +228,15 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<{query:string, 
             filtro += " AND p.id = ? ";
             params.push(filtros.idProveedor);
         }
+        // Estado de cuenta (mismo criterio que clientes): saldo actual = el del último movimiento del ledger.
+        // saldo > 0 = le debemos al proveedor (deuda); < 0 = a favor nuestro; sin movimientos = al día.
+        // Ausente, 'todos' o un valor desconocido: sin filtro.
+        const saldoActual = "ROUND((SELECT saldo FROM proveedor_cuenta_movimientos WHERE idProveedor = p.id ORDER BY id DESC LIMIT 1), 2)";
+        switch (filtros.estadoCuenta) {
+            case 'deuda':   filtro += ` AND ${saldoActual} > 0 `; break;
+            case 'a_favor': filtro += ` AND ${saldoActual} < 0 `; break;
+            case 'al_dia':  filtro += ` AND COALESCE(${saldoActual}, 0) = 0 `; break;
+        }
 
         if (esTotal)
         {
