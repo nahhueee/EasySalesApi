@@ -16,6 +16,8 @@ const path = require('path');
 const fs = require('fs');
 const mysql = require('mysql2/promise');
 const knexLib = require('knex');
+// Fase 3.5-A: toda conexión que migra fuerza InnoDB por sesión (helper compartido, ver src/db/helpers/sesionInnoDB.js).
+const { afterCreateInnoDB } = require('../../src/db/helpers/sesionInnoDB');
 
 const DB_DEFAULT = 'diag_referencia';
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -73,6 +75,7 @@ async function correrMigrations(credenciales, nombreBase) {
       password: credenciales.password,
       database: nombreBase,
     },
+    pool: { afterCreate: afterCreateInnoDB },
     migrations: { directory: MIGRATIONS_DIR },
   });
 

@@ -24,6 +24,8 @@ const fs = require('fs');
 const { spawnSync } = require('child_process');
 const mysql = require('mysql2/promise');
 const knexLib = require('knex');
+// Fase 3.5-A: toda conexión que migra fuerza InnoDB por sesión (helper compartido, ver src/db/helpers/sesionInnoDB.js).
+const { afterCreateInnoDB } = require('../src/db/helpers/sesionInnoDB');
 
 const ROOT = path.resolve(__dirname, '..');
 const ENV = process.env.NODE_ENV || 'pc';
@@ -139,6 +141,7 @@ async function main() {
   const knex = knexLib({
     client: 'mysql2',
     connection: { host, user, password, database },
+    pool: { afterCreate: afterCreateInnoDB },
     migrations: { directory: MIGRATIONS_DIR },
   });
   try {

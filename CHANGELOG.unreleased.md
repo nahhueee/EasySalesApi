@@ -28,3 +28,4 @@ PARA CLAUDE, cuando te pida "traducime el changelog pendiente" antes de un relea
 No edites este archivo vos mismo salvo que te lo pida explícitamente — el que lo
 vacía y archiva en CHANGELOG.md es el script de release (build-changelog.js).
 -->
+- [mejora] mejoras internas de integridad de datos: todas las tablas InnoDB, FKs sobre las relaciones legacy, productos sin categoria valida pasan a "Sin categoria" (NULL)

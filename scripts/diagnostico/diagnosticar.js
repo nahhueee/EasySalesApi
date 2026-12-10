@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // scripts/diagnostico/diagnosticar.js
 //
-// Fase 3.0 — corre los checks C1-C12 (ver documentos/handoff_fase3_0_diagnostico_schema.md;
+// Fase 3.0 — corre los checks C1-C14 (C13 y C14 son de la 3.5-0; ver documentos/handoff_fase3_0_diagnostico_schema.md;
 // C12 es de la 3.4-0, ver documentos/handoff_fase3_4_0_diagnostico_caja.md)
 // contra una base "diag_*" (backup real restaurado, o diag_referencia) y escribe un informe
 // en markdown. Solo lectura: únicamente SELECT e information_schema.
@@ -74,7 +74,7 @@ function versionMysqlDelDump(rutaDump) {
     const buffer = Buffer.alloc(8192);
     const bytesLeidos = fs.readSync(fd, buffer, 0, buffer.length, 0);
     fs.closeSync(fd);
-    const primerasLineas = buffer.toString('utf8', 0, bytesLeidos).split('\n').slice(0, 10);
+    const primerasLineas = buffer.toString('utf8', 0, bytesLeidos).split(/\r?\n/).slice(0, 10); // dumps hechos con redirección de PowerShell traen CRLF
     for (const linea of primerasLineas) {
       const match = linea.match(/--\s*Server version\s+(.+)$/i);
       if (match) return match[1].trim();
@@ -1353,6 +1353,554 @@ async function checkC12(conn, ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// C13 / C14 — Fase 3.5-0 (ver documentos/handoff_fase3_5_0_diagnostico_cierre.md)
+// Solo lectura. Sin datos personales: únicamente ids, conteos, montos y fechas.
+// ---------------------------------------------------------------------------
+
+// Misma condición que `VENTA_CUENTA` de src/services/resumenCajaService.ts (línea 26): "venta que cuenta"
+// = sin baja, o con nota de crédito total. Copiada tal cual (alias `v` = ventas).
+const VENTA_CUENTA_SQL = '(v.fechaBaja IS NULL OR EXISTS (SELECT 1 FROM notas_credito nct WHERE nct.idVenta = v.id AND nct.esParcial = 0))';
+const TOLERANCIA_PESOS = 0.01;
+const MIG_CAJA_NUEVA = '20261103090000_caja_cierres_y_origen_pagos';
+const MIG_EVENTOS = '20261022180000_eventos';
+
+function faltaTabla(ctx, tablas) {
+  return tablas.filter(t => !ctx.columnas.has(t));
+}
+
+async function fechaMigration(conn, nombre) {
+  const r = await filas(conn,
+    `SELECT DATE_FORMAT(migration_time, '%Y-%m-%d %H:%i:%s') AS t, DATE_FORMAT(migration_time, '%Y-%m-%d') AS d
+     FROM knex_migrations WHERE name LIKE ? LIMIT 1`, [`${nombre}%`]);
+  return r[0] || null;
+}
+
+function listaIds(rows, campo = 'id', max = 10) {
+  if (!rows.length) return '—';
+  return rows.slice(0, max).map(r => r[campo]).join(', ') + (rows.length > max ? ', …' : '');
+}
+
+function pct(n, total) {
+  return Number(total) > 0 ? `${(100 * Number(n) / Number(total)).toFixed(1)}%` : '—';
+}
+
+// Corre cada subsección aislada: si una query falla se registra el error y se sigue.
+async function correrPartes(conn, ctx, f, partes) {
+  for (const [id, fn] of partes) {
+    try {
+      await fn(conn, ctx, f);
+    } catch (err) {
+      ctx.reporte.error(`${id}: ${err.message}`);
+      console.error(`  ${id} falló (se sigue con la próxima parte): ${err.message}`);
+    }
+    ctx.reporte.linea('');
+  }
+}
+
+// ----- C13 -----
+
+async function c13_1(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.1 Cajas de la ventana: abiertas / cerradas / cerradas sin cierre registrado');
+  R.linea('');
+  const [r] = await filas(conn,
+    `SELECT COUNT(*) AS total, COALESCE(SUM(c.finalizada = 0), 0) AS abiertas, COALESCE(SUM(c.finalizada = 1), 0) AS cerradas,
+            COALESCE(SUM(c.finalizada = 1 AND NOT EXISTS (SELECT 1 FROM cajas_cierres k WHERE k.idCaja = c.id)), 0) AS sinCierre
+     FROM cajas c WHERE ${f.W}`, [f.corte]);
+  R.linea(`Cajas en la ventana: ${r.total} · abiertas: ${r.abiertas} · cerradas: ${r.cerradas} · **cerradas sin ninguna fila en \`cajas_cierres\`: ${r.sinCierre}** (esperado 0)`);
+  if (Number(r.sinCierre) > 0) {
+    const ids = await filas(conn,
+      `SELECT c.id, DATE_FORMAT(c.fecha, '%Y-%m-%d') AS fecha FROM cajas c
+       WHERE ${f.W} AND c.finalizada = 1 AND NOT EXISTS (SELECT 1 FROM cajas_cierres k WHERE k.idCaja = c.id) ORDER BY c.id`, [f.corte]);
+    R.tabla(['Caja', 'Fecha'], ids.slice(0, 30).map(x => [x.id, x.fecha]));
+    R.hallazgo(`${r.sinCierre} caja(s) cerrada(s) sin fila en \`cajas_cierres\` (cierre por la ruta vieja o terminal no actualizada). Define si se puede borrar \`PUT /cajas/finalizar\`.`);
+  }
+}
+
+async function c13_2(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.2 Desvío al cerrar (`ventasAcumulador − ventasRecalculado`)');
+  R.linea('');
+  const rows = await filas(conn,
+    `SELECT k.id AS idCierre, k.idCaja, (k.ventasAcumulador - k.ventasRecalculado) AS d
+     FROM cajas_cierres k JOIN cajas c ON c.id = k.idCaja WHERE ${f.W}`, [f.corte]);
+  const b = { cero: 0, m100: 0, m1000: 0, mas: 0, nulo: 0 };
+  for (const x of rows) {
+    if (x.d == null) { b.nulo++; continue; }
+    const a = Math.abs(Number(x.d));
+    if (a <= TOLERANCIA_PESOS) b.cero++; else if (a < 100) b.m100++; else if (a < 1000) b.m1000++; else b.mas++;
+  }
+  R.linea(`Cierres en la ventana: ${rows.length}`);
+  R.tabla(['Tramo', 'Cierres'], [
+    ['= 0 (tolerancia 0,01)', b.cero], ['< $100', b.m100], ['< $1.000', b.m1000], ['≥ $1.000', b.mas], ['sin dato (NULL)', b.nulo]]);
+  const top = rows.filter(x => x.d != null && Math.abs(Number(x.d)) > TOLERANCIA_PESOS)
+    .sort((a, c) => Math.abs(c.d) - Math.abs(a.d)).slice(0, 10);
+  if (top.length) {
+    R.linea('Top 10 por desvío:');
+    R.tabla(['Caja', 'Cierre', 'Desvío'], top.map(x => [x.idCaja, x.idCierre, redondear2(x.d)]));
+    R.hallazgo(`${b.m100 + b.m1000 + b.mas} cierre(s) con desvío al cerrar (esperado: todos en 0).`, { critico: b.m1000 + b.mas > 0 });
+  }
+}
+
+async function c13_3(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.3 Desvío hoy (cajas cerradas, último cierre)');
+  R.linea('');
+  R.linea('Regla de "venta que cuenta": `VENTA_CUENTA` de `src/services/resumenCajaService.ts` (línea 26): `v.fechaBaja IS NULL` o existe nota de crédito total (`esParcial = 0`). Se recalcula `SUM(ventas.total)` por `ventas.idCaja` y se compara contra `cajas.ventas` y contra `ventasRecalculado` del último cierre. Solo cajas con `finalizada = 1` hoy (una caja reabierta y aún abierta se excluye).');
+  R.linea('');
+  const rows = await filas(conn,
+    `SELECT c.id, c.ventas AS acumulador, k.ventasRecalculado AS delCierre, COALESCE(s.total, 0) AS hoy
+     FROM cajas c
+     JOIN cajas_cierres k ON k.id = (SELECT MAX(k2.id) FROM cajas_cierres k2 WHERE k2.idCaja = c.id)
+     LEFT JOIN (SELECT v.idCaja, SUM(v.total) AS total FROM ventas v WHERE ${VENTA_CUENTA_SQL} GROUP BY v.idCaja) s ON s.idCaja = c.id
+     WHERE ${f.W} AND c.finalizada = 1`, [f.corte]);
+  const dif = (a, b) => Math.abs(Number(a ?? 0) - Number(b ?? 0));
+  const malA = rows.filter(x => dif(x.hoy, x.acumulador) > TOLERANCIA_PESOS);
+  const malB = rows.filter(x => dif(x.hoy, x.delCierre) > TOLERANCIA_PESOS);
+  R.linea(`Cajas cerradas evaluadas: ${rows.length} · difieren de \`cajas.ventas\`: **${malA.length}** · difieren de \`ventasRecalculado\` del cierre: **${malB.length}** (esperado 0 y 0)`);
+  const peores = rows.filter(x => malA.includes(x) || malB.includes(x))
+    .sort((a, c) => Math.max(dif(c.hoy, c.acumulador), dif(c.hoy, c.delCierre)) - Math.max(dif(a.hoy, a.acumulador), dif(a.hoy, a.delCierre))).slice(0, 10);
+  if (peores.length) {
+    R.tabla(['Caja', 'Recalculado hoy', 'cajas.ventas', 'ventasRecalculado (cierre)'],
+      peores.map(x => [x.id, redondear2(x.hoy), redondear2(x.acumulador), redondear2(x.delCierre)]));
+    R.hallazgo(`${new Set([...malA, ...malB]).size} caja(s) cerrada(s) cuyo total cambió o no coincide después del cierre.`, { critico: true });
+  }
+}
+
+async function c13_4(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.4 `resumen.caja.historica` en cierres de la ventana');
+  R.linea('');
+  const rows = await filas(conn,
+    `SELECT JSON_UNQUOTE(JSON_EXTRACT(k.resumen, '$.caja.historica')) AS h, COUNT(*) AS n
+     FROM cajas_cierres k JOIN cajas c ON c.id = k.idCaja WHERE ${f.W} GROUP BY h`, [f.corte]);
+  R.tabla(['historica', 'Cierres'], rows.map(x => [x.h ?? '(sin la clave)', x.n]));
+  if (!rows.length) R.linea('(sin cierres en la ventana)');
+  const raros = rows.filter(x => x.h !== 'false');
+  if (raros.length) R.hallazgo(`Cierres de la ventana con \`historica\` distinto de false: ${raros.map(x => `${x.h ?? 'NULL'}=${x.n}`).join(', ')}.`);
+}
+
+async function c13_5(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.5 Arqueo (información, sin valor esperado)');
+  R.linea('');
+  const rows = await filas(conn,
+    `SELECT k.efectivoContado, k.diferencia FROM cajas_cierres k JOIN cajas c ON c.id = k.idCaja WHERE ${f.W}`, [f.corte]);
+  const conContado = rows.filter(x => x.efectivoContado != null);
+  const t = { justo: 0, f500: 0, f5000: 0, fMas: 0, s500: 0, s5000: 0, sMas: 0 };
+  for (const x of conContado) {
+    const d = Number(x.diferencia ?? 0);
+    const a = Math.abs(d);
+    if (a <= TOLERANCIA_PESOS) t.justo++;
+    else if (d < 0) { if (a < 500) t.f500++; else if (a < 5000) t.f5000++; else t.fMas++; }
+    else { if (a < 500) t.s500++; else if (a < 5000) t.s5000++; else t.sMas++; }
+  }
+  R.linea(`Cierres: ${rows.length} · con contado: ${conContado.length} · sin contar: ${rows.length - conContado.length}`);
+  R.tabla(['Resultado del arqueo', 'Cierres'], [
+    ['justo (±0,01)', t.justo],
+    ['faltante < $500', t.f500], ['faltante < $5.000', t.f5000], ['faltante ≥ $5.000', t.fMas],
+    ['sobrante < $500', t.s500], ['sobrante < $5.000', t.s5000], ['sobrante ≥ $5.000', t.sMas]]);
+}
+
+async function c13_6(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.6 Reaperturas');
+  R.linea('');
+  const [a] = await filas(conn,
+    `SELECT COUNT(*) AS cajasConMasDeUnCierre, COALESCE(SUM(n - 1), 0) AS cierresExtra
+     FROM (SELECT k.idCaja, COUNT(*) AS n FROM cajas_cierres k JOIN cajas c ON c.id = k.idCaja WHERE ${f.W} GROUP BY k.idCaja HAVING COUNT(*) > 1) t`, [f.corte]);
+  const [b] = await filas(conn,
+    `SELECT COUNT(*) AS n FROM cajas c WHERE ${f.W} AND c.finalizada = 0 AND EXISTS (SELECT 1 FROM cajas_cierres k WHERE k.idCaja = c.id)`, [f.corte]);
+  const [e] = await filas(conn,
+    `SELECT COUNT(*) AS n FROM eventos e WHERE e.accion = 'CAJA_REABRIR' AND e.entidad = 'cajas'
+       AND e.entidadId IN (SELECT c.id FROM cajas c WHERE ${f.W})`, [f.corte]);
+  const esperadas = Number(a.cierresExtra) + Number(b.n);
+  R.linea(`Cajas con más de 1 cierre: ${a.cajasConMasDeUnCierre} (cierres extra: ${a.cierresExtra}) · cajas hoy abiertas que ya tuvieron un cierre (reabiertas sin re-cerrar): ${b.n} · eventos \`CAJA_REABRIR\`: ${e.n}`);
+  R.linea(`Coherencia: eventos \`CAJA_REABRIR\` (${e.n}) vs cierres extra + reabiertas sin re-cerrar (${esperadas}).`);
+  const [fuera] = await filas(conn,
+    `SELECT COUNT(*) AS n, MIN(DATE_FORMAT(e.fecha, '%Y-%m-%d')) AS desde, MAX(DATE_FORMAT(e.fecha, '%Y-%m-%d')) AS hasta,
+            COALESCE(SUM(e.fecha < (SELECT MIN(k.fecha) FROM cajas_cierres k)), 0) AS antesDelPrimerCierre
+     FROM eventos e WHERE e.accion = 'CAJA_REABRIR' AND e.entidad = 'cajas'
+       AND e.entidadId NOT IN (SELECT c.id FROM cajas c WHERE ${f.W})`, [f.corte]);
+  R.linea(`Eventos \`CAJA_REABRIR\` sobre cajas **fuera** de la ventana: ${fuera.n}` +
+    (Number(fuera.n) ? ` (${fuera.desde} a ${fuera.hasta}; ${fuera.antesDelPrimerCierre} anteriores al primer cierre de \`cajas_cierres\`)` : ''));
+  if (Number(fuera.antesDelPrimerCierre) > 0) {
+    R.hallazgo(`${fuera.antesDelPrimerCierre} evento(s) \`CAJA_REABRIR\` anteriores al primer cierre registrado en \`cajas_cierres\` (reapertura por la ruta vieja, o evento escrito antes de la 3.4).`);
+  }
+  if (Number(e.n) !== esperadas) {
+    R.hallazgo(`Reaperturas incoherentes: ${e.n} evento(s) \`CAJA_REABRIR\` contra ${esperadas} esperadas por \`cajas_cierres\`.`);
+  }
+}
+
+// Fragmento "esta fila es posterior al primer cierre y ninguna reapertura la explica".
+function sqlPosteriorSinReapertura(tsExpr) {
+  return `(${tsExpr}) > (SELECT MIN(k.fecha) FROM cajas_cierres k WHERE k.idCaja = c.id)
+      AND NOT EXISTS (SELECT 1 FROM eventos er WHERE er.accion = 'CAJA_REABRIR' AND er.entidad = 'cajas' AND er.entidadId = c.id
+                        AND er.fecha <= (${tsExpr})
+                        AND NOT EXISTS (SELECT 1 FROM cajas_cierres k3 WHERE k3.idCaja = c.id AND k3.fecha > er.fecha AND k3.fecha <= (${tsExpr})))`;
+}
+
+async function c13_7(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.7 Inmutabilidad después del cierre');
+  R.linea('');
+  R.linea('Una fila viola si su fecha es posterior al **primer** cierre de su caja y no hay una reapertura (`CAJA_REABRIR`) anterior a la fila sin un nuevo cierre entre medio. Fechas: `ventas` = `TIMESTAMP(fecha, hora)` (la hora tiene precisión de minuto); `ventas_pagos_detalle.fecha`; `cajas_movimientos` **no tiene fecha**, se usa la del evento `CAJA_MOVIMIENTO_CREAR` (los movimientos sin evento no se pueden fechar y se cuentan aparte).');
+  R.linea('');
+  const evMov = "(SELECT MIN(ev.fecha) FROM eventos ev WHERE ev.accion = 'CAJA_MOVIMIENTO_CREAR' AND ev.entidad = 'cajas_movimientos' AND ev.entidadId = cm.id)";
+  const casos = [
+    ['ventas', `SELECT v.id FROM cajas c JOIN ventas v ON v.idCaja = c.id WHERE ${f.W} AND ${sqlPosteriorSinReapertura('TIMESTAMP(v.fecha, v.hora)')}`],
+    ['ventas_pagos_detalle (idCaja)', `SELECT vpd.id FROM cajas c JOIN ventas_pagos_detalle vpd ON vpd.idCaja = c.id WHERE ${f.W} AND ${sqlPosteriorSinReapertura('vpd.fecha')}`],
+    ['cajas_movimientos', `SELECT cm.id FROM cajas c JOIN cajas_movimientos cm ON cm.idCaja = c.id WHERE ${f.W} AND ${sqlPosteriorSinReapertura(evMov)}`],
+  ];
+  const filasTabla = [];
+  let total = 0;
+  for (const [nombre, sql] of casos) {
+    try {
+      const r = await filas(conn, sql, [f.corte]);
+      total += r.length;
+      filasTabla.push([nombre, r.length, listaIds(r)]);
+    } catch (err) {
+      R.error(`C13.7 ${nombre}: ${err.message}`);
+      filasTabla.push([nombre, 'ERROR', '—']);
+    }
+  }
+  R.tabla(['Tabla', 'Filas posteriores al cierre sin reapertura', 'Ids (hasta 10)'], filasTabla);
+  const [sinFecha] = await filas(conn,
+    `SELECT COUNT(*) AS n FROM cajas c JOIN cajas_movimientos cm ON cm.idCaja = c.id
+     WHERE ${f.W} AND EXISTS (SELECT 1 FROM cajas_cierres k WHERE k.idCaja = c.id)
+       AND NOT EXISTS (SELECT 1 FROM eventos ev WHERE ev.accion = 'CAJA_MOVIMIENTO_CREAR' AND ev.entidad = 'cajas_movimientos' AND ev.entidadId = cm.id)`, [f.corte]);
+  R.linea(`Movimientos de cajas con cierre que no tienen evento \`CAJA_MOVIMIENTO_CREAR\` (no se pueden fechar): ${sinFecha.n}`);
+  if (total > 0) R.hallazgo(`${total} fila(s) creadas después del cierre de su caja sin reapertura que lo explique.`, { critico: true });
+}
+
+async function c13_8(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.8 Origen marcado');
+  R.linea('');
+  const [vpd] = await filas(conn,
+    `SELECT COUNT(*) AS n FROM ventas_pagos_detalle vpd
+     WHERE vpd.origen IS NULL AND (vpd.idCaja IN (SELECT c.id FROM cajas c WHERE ${f.W})
+        OR vpd.idVenta IN (SELECT v.id FROM ventas v JOIN cajas c ON c.id = v.idCaja WHERE ${f.W}))`, [f.corte, f.corte]);
+  const [cm] = await filas(conn,
+    `SELECT COUNT(*) AS n FROM cajas_movimientos cm WHERE cm.origen IS NULL AND cm.idCaja IN (SELECT c.id FROM cajas c WHERE ${f.W})`, [f.corte]);
+  R.tabla(['Tabla', 'Filas de la ventana con origen NULL'], [['ventas_pagos_detalle', vpd.n], ['cajas_movimientos', cm.n]]);
+  if (Number(vpd.n) + Number(cm.n) > 0) R.hallazgo(`Filas sin \`origen\` en la ventana: vpd=${vpd.n}, cajas_movimientos=${cm.n}.`);
+}
+
+async function c13_9(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.9 Cobros: `cajas_movimientos` vs `ventas_pagos_detalle` (origen = cobro)');
+  R.linea('');
+  const rows = await filas(conn,
+    `SELECT c.id,
+            COALESCE((SELECT SUM(cm.monto) FROM cajas_movimientos cm WHERE cm.idCaja = c.id AND cm.origen = 'cobro'), 0) AS movs,
+            COALESCE((SELECT SUM(CASE WHEN UPPER(cm.tipoMovimiento) = 'SALIDA' THEN -cm.monto ELSE cm.monto END)
+                      FROM cajas_movimientos cm WHERE cm.idCaja = c.id AND cm.origen = 'cobro'), 0) AS movsNeto,
+            COALESCE((SELECT SUM(vpd.monto) FROM ventas_pagos_detalle vpd WHERE vpd.idCaja = c.id AND vpd.origen = 'cobro'), 0) AS pagos
+     FROM cajas c WHERE ${f.W}`, [f.corte]);
+  const mal = rows.filter(x => Math.abs(Number(x.movs) - Number(x.pagos)) > TOLERANCIA_PESOS);
+  const malNeto = rows.filter(x => Math.abs(Number(x.movsNeto) - Number(x.pagos)) > TOLERANCIA_PESOS);
+  R.linea('Nota de método: el código de cobro (`cuentasCorsRepository`) inserta `ventas_pagos_detalle` con `idEntrega` y **sin `idCaja`**; por eso la comparación pedida (por `vpd.idCaja`) da casi siempre 0 del lado de vpd. Abajo se compara además por `idEntrega`, que es la unión real.');
+  R.linea(`Cajas evaluadas: ${rows.length} · con diferencia (suma simple, como pide el handoff): **${mal.length}** · con diferencia neteando SALIDAS (cobros revertidos) de los movimientos: ${malNeto.length}`);
+  if (mal.length) {
+    R.tabla(['Caja', 'Σ cajas_movimientos (cobro)', 'Σ neto (ENTRADA − SALIDA)', 'Σ ventas_pagos_detalle (cobro, idCaja)'],
+      mal.sort((a, c) => Math.abs(c.movs - c.pagos) - Math.abs(a.movs - a.pagos)).slice(0, 10)
+        .map(x => [x.id, redondear2(x.movs), redondear2(x.movsNeto), redondear2(x.pagos)]));
+    R.linea('(No se cuenta como hallazgo: ver la nota de método y la comparación por idEntrega.)');
+  }
+  const porEntrega = await filas(conn,
+    `SELECT c.id,
+            COALESCE((SELECT SUM(cm.monto) FROM cajas_movimientos cm WHERE cm.idCaja = c.id AND cm.origen = 'cobro' AND cm.idEntrega IS NOT NULL AND UPPER(cm.tipoMovimiento) = 'ENTRADA'), 0) AS movs,
+            COALESCE((SELECT SUM(vpd.monto) FROM ventas_pagos_detalle vpd WHERE vpd.origen = 'cobro' AND vpd.idEntrega IN
+                      (SELECT cm.idEntrega FROM cajas_movimientos cm WHERE cm.idCaja = c.id AND cm.origen = 'cobro' AND cm.idEntrega IS NOT NULL)), 0) AS pagos,
+            (SELECT COUNT(*) FROM cajas_movimientos cm WHERE cm.idCaja = c.id AND cm.origen = 'cobro') AS filasCobro
+     FROM cajas c WHERE ${f.W}`, [f.corte]);
+  const malE = porEntrega.filter(x => Math.abs(Number(x.movs) - Number(x.pagos)) > TOLERANCIA_PESOS);
+  R.linea(`Por \`idEntrega\` (unión real): cajas con cobros: ${porEntrega.filter(x => Number(x.filasCobro) > 0).length} · **con diferencia: ${malE.length}** (esperado 0)`);
+  if (malE.length) {
+    R.tabla(['Caja', 'Σ cajas_movimientos ENTRADA cobro (con idEntrega)', 'Σ ventas_pagos_detalle (mismas entregas)'],
+      malE.sort((a, c) => Math.abs(c.movs - c.pagos) - Math.abs(a.movs - a.pagos)).slice(0, 10).map(x => [x.id, redondear2(x.movs), redondear2(x.pagos)]));
+    R.hallazgo(`${malE.length} caja(s) donde los cobros de \`cajas_movimientos\` y de \`ventas_pagos_detalle\` (por idEntrega) no coinciden.`);
+  }
+}
+
+async function c13_10(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C13.10 Fondo de proveedores');
+  R.linea('');
+  const [r] = await filas(conn,
+    `SELECT COUNT(*) AS cajasConFondo FROM cajas c WHERE ${f.W} AND c.fondoProveedores IS NOT NULL`, [f.corte]);
+  const sinMov = await filas(conn,
+    `SELECT pm.id, pm.idCaja, (c.fondoProveedores IS NOT NULL) AS conFondo
+     FROM proveedor_cuenta_movimientos pm JOIN cajas c ON c.id = pm.idCaja
+     WHERE ${f.W} AND pm.tipo = 'pago'
+       AND NOT EXISTS (SELECT 1 FROM cajas_movimientos cm WHERE cm.idProveedorMovimiento = pm.id)
+     ORDER BY pm.id`, [f.corte]);
+  const [pagos] = await filas(conn,
+    `SELECT COUNT(*) AS n FROM proveedor_cuenta_movimientos pm JOIN cajas c ON c.id = pm.idCaja WHERE ${f.W} AND pm.tipo = 'pago'`, [f.corte]);
+  const exc = await filas(conn,
+    `SELECT c.id, c.fondoProveedores AS fondo,
+            COALESCE(SUM(CASE WHEN cm.origen = 'proveedor' THEN (CASE WHEN UPPER(cm.tipoMovimiento) = 'SALIDA' THEN cm.monto ELSE -cm.monto END) END), 0) AS pagado
+     FROM cajas c LEFT JOIN cajas_movimientos cm ON cm.idCaja = c.id
+     WHERE ${f.W} AND c.fondoProveedores IS NOT NULL GROUP BY c.id, c.fondoProveedores
+     HAVING pagado > fondo + ${TOLERANCIA_PESOS}`, [f.corte]);
+  R.linea(`Cajas con fondo asignado: ${r.cajasConFondo} · pagos a proveedor con \`idCaja\` en la ventana: ${pagos.n} · **sin su \`cajas_movimientos\`: ${sinMov.length}** (esperado 0) · cajas con excedente (pagado > fondo): ${exc.length}`);
+  if (sinMov.length) {
+    R.tabla(['Pago (movimiento proveedor)', 'Caja', 'Caja con fondo'], sinMov.slice(0, 20).map(x => [x.id, x.idCaja, Number(x.conFondo) === 1 ? 'sí' : 'no']));
+    R.hallazgo(`${sinMov.length} pago(s) a proveedor imputados a una caja de la ventana sin su movimiento de caja.`, { critico: true });
+  }
+  if (exc.length) R.linea(`Cajas con excedente: ${listaIds(exc)}`);
+}
+
+async function checkC13(conn, ctx) {
+  const R = ctx.reporte;
+  const faltan = faltaTabla(ctx, ['cajas', 'cajas_cierres', 'cajas_movimientos', 'ventas', 'ventas_pagos_detalle', 'eventos', 'knex_migrations']);
+  const mig = ctx.columnas.has('knex_migrations') ? await fechaMigration(conn, MIG_CAJA_NUEVA) : null;
+  if (!mig) {
+    R.linea('3.4 no instalada (no está la migration `' + MIG_CAJA_NUEVA + '` en `knex_migrations`).');
+    return;
+  }
+  R.linea(`Deploy de la 3.4 en esta base: migration \`${MIG_CAJA_NUEVA}\` corrida el **${mig.t}**.`);
+  R.linea('Ventana: cajas no eliminadas con `cajas.fecha` **posterior al día** del deploy (`fecha > ' + mig.d + '`); las cajas del día del deploy quedan afuera porque pueden haberse abierto con el sistema anterior.');
+  R.linea('');
+  if (faltan.length) {
+    R.hallazgo(`Faltan tablas para C13: ${faltan.join(', ')}.`);
+    return;
+  }
+  const f = { W: 'c.fechaBaja IS NULL AND c.fecha > ?', corte: mig.d };
+  await correrPartes(conn, ctx, f, [
+    ['C13.1', c13_1], ['C13.2', c13_2], ['C13.3', c13_3], ['C13.4', c13_4], ['C13.5', c13_5],
+    ['C13.6', c13_6], ['C13.7', c13_7], ['C13.8', c13_8], ['C13.9', c13_9], ['C13.10', c13_10],
+  ]);
+}
+
+// ----- C14 -----
+
+// Cuenta filas de `baseSql` (que devuelve una columna `id`) sin evento `accion`/`entidad` con entidadId = id.
+async function contarSinEvento(conn, baseSql, params, accion, entidad) {
+  const join = 'LEFT JOIN (SELECT DISTINCT entidadId AS eid FROM eventos WHERE accion = ? AND entidad = ?) e ON e.eid = b.id';
+  const [r] = await filas(conn, `SELECT COUNT(*) AS total, COALESCE(SUM(e.eid IS NULL), 0) AS sin FROM (${baseSql}) b ${join}`, [...params, accion, entidad]);
+  const ids = Number(r.sin) > 0
+    ? await filas(conn, `SELECT b.id FROM (${baseSql}) b ${join} WHERE e.eid IS NULL ORDER BY b.id`, [...params, accion, entidad])
+    : [];
+  return { total: Number(r.total), sin: Number(r.sin), ids };
+}
+
+async function c14_1(conn, ctx, f) {
+  const R = ctx.reporte;
+  R.linea('### C14.1 Operaciones sin su evento');
+  R.linea('');
+  R.linea('Unión por `entidad` + `entidadId` (verificado en el código): `VENTA_CREAR`/`VENTA_ANULAR` → `ventas.id`; `NC_EMITIR` → `notas_credito.id`; `CAJA_ABRIR`/`CAJA_CERRAR`/`CAJA_REABRIR` → `cajas.id` (**cerrar y reabrir son N por caja: no se unen 1 a 1, se comparan cantidades por caja**); `CAJA_MOVIMIENTO_CREAR`/`_ANULAR` → `cajas_movimientos.id` (anular usa el id del movimiento original); `CC_COBRO` → entidad `cuenta_corriente`, `entidadId = ventas_entrega.id` (el ledger `tipo = entrega` no sirve de base: la venta con pago también lo escribe, con `idReferencia = idVenta`); `PROVEEDOR_PAGO`/`PROVEEDOR_FACTURA` → entidad `proveedores`, `entidadId = proveedor_cuenta_movimientos.id`; `STOCK_AJUSTE`/`STOCK_INGRESO` → entidad `productos`, `entidadId = idProducto` (**no** el id del movimiento: se compara por producto, cantidad de movimientos vs cantidad de eventos).');
+  R.linea('');
+  R.linea(`Ventana: desde el deploy de \`eventos\` (${f.mig.t}). Para tablas con fecha de día se usa \`fecha > ${f.mig.d}\` (el día del deploy queda afuera); \`cajas_movimientos\` se acota por la fecha de su caja.`);
+  R.linea('');
+
+  const D = f.mig.d;
+  const T = f.mig.t;
+  const t = ctx.columnas;
+  const casos = [];
+  if (t.has('ventas')) {
+    casos.push(['Ventas creadas', 'VENTA_CREAR', 'ventas', 'SELECT v.id FROM ventas v WHERE v.fecha > ?', [D]]);
+    casos.push(['Ventas anuladas (sin NC total)', 'VENTA_ANULAR', 'ventas',
+      `SELECT v.id FROM ventas v WHERE v.fechaBaja > ?${t.has('notas_credito') ? ' AND NOT EXISTS (SELECT 1 FROM notas_credito n WHERE n.idVenta = v.id AND n.esParcial = 0)' : ''}`, [D]]);
+  }
+  if (t.has('notas_credito')) casos.push(['Notas de crédito', 'NC_EMITIR', 'notas_credito', 'SELECT n.id FROM notas_credito n WHERE n.fecha >= ?', [T]]);
+  if (t.has('cajas')) casos.push(['Cajas abiertas', 'CAJA_ABRIR', 'cajas', 'SELECT c.id FROM cajas c WHERE c.fecha > ?', [D]]);
+  if (t.has('cajas_movimientos') && t.has('cajas')) {
+    casos.push(['cajas_movimientos origen=manual', 'CAJA_MOVIMIENTO_CREAR', 'cajas_movimientos',
+      "SELECT cm.id FROM cajas_movimientos cm JOIN cajas c ON c.id = cm.idCaja WHERE cm.origen = 'manual' AND c.fecha > ?", [D]]);
+    casos.push(['cajas_movimientos anulados (idMovimientoCompensado)', 'CAJA_MOVIMIENTO_ANULAR', 'cajas_movimientos',
+      'SELECT cm.id FROM cajas_movimientos cm JOIN cajas c ON c.id = cm.idCaja WHERE cm.idMovimientoCompensado IS NOT NULL AND c.fecha > ?', [D]]);
+    casos.push(['cajas_movimientos, cualquier origen (informativo)', 'CAJA_MOVIMIENTO_CREAR', 'cajas_movimientos',
+      'SELECT cm.id FROM cajas_movimientos cm JOIN cajas c ON c.id = cm.idCaja WHERE c.fecha > ?', [D]]);
+  }
+  // Base = ventas_entrega (1 fila por cobro de CC). OJO: el ledger cuenta_corriente_movimientos.tipo = 'entrega' NO sirve de base:
+  // también lo escribe la venta con pago (descripcion 'Pago: <medio>', idReferencia = idVenta, ventasRepository).
+  if (t.has('ventas_entrega')) casos.push(['Cobros de cuenta corriente (ventas_entrega)', 'CC_COBRO', 'cuenta_corriente',
+    'SELECT e.id FROM ventas_entrega e WHERE e.fecha >= ?', [T]]);
+  if (t.has('proveedor_cuenta_movimientos')) {
+    casos.push(['Pagos a proveedor', 'PROVEEDOR_PAGO', 'proveedores', "SELECT pm.id FROM proveedor_cuenta_movimientos pm WHERE pm.tipo = 'pago' AND pm.fecha > ?", [D]]);
+    casos.push(['Facturas de proveedor', 'PROVEEDOR_FACTURA', 'proveedores', "SELECT pm.id FROM proveedor_cuenta_movimientos pm WHERE pm.tipo = 'factura' AND pm.fecha > ?", [D]]);
+  }
+
+  const tabla = [];
+  let totalSin = 0;
+  for (const [nombre, accion, entidad, sql, params] of casos) {
+    try {
+      const r = await contarSinEvento(conn, sql, params, accion, entidad);
+      const informativo = nombre.includes('informativo');
+      if (!informativo) totalSin += r.sin;
+      tabla.push([nombre, `\`${accion}\``, r.total, r.sin, pct(r.sin, r.total), listaIds(r.ids)]);
+      if (r.sin > 0 && !informativo) R.hallazgo(`${nombre}: ${r.sin} de ${r.total} sin evento \`${accion}\`.`);
+    } catch (err) {
+      R.error(`C14.1 ${nombre}: ${err.message}`);
+      tabla.push([nombre, `\`${accion}\``, 'ERROR', '—', '—', '—']);
+    }
+  }
+
+  // Cierres y reaperturas: N por caja.
+  if (t.has('cajas_cierres') && t.has('cajas')) {
+    try {
+      const cierres = await filas(conn,
+        `SELECT t.idCaja AS id, t.n AS cierres, COALESCE(e.n, 0) AS eventos
+         FROM (SELECT k.idCaja, COUNT(*) AS n FROM cajas_cierres k WHERE k.fecha >= ? GROUP BY k.idCaja) t
+         LEFT JOIN (SELECT entidadId, COUNT(*) AS n FROM eventos WHERE accion = 'CAJA_CERRAR' AND entidad = 'cajas' GROUP BY entidadId) e ON e.entidadId = t.idCaja`, [T]);
+      const falt = cierres.filter(x => Number(x.cierres) > Number(x.eventos));
+      const sinTot = falt.reduce((s, x) => s + Number(x.cierres) - Number(x.eventos), 0);
+      const total = cierres.reduce((s, x) => s + Number(x.cierres), 0);
+      totalSin += sinTot;
+      tabla.push(['Cierres de caja (por caja: cierres − eventos)', '`CAJA_CERRAR`', total, sinTot, pct(sinTot, total), listaIds(falt)]);
+      if (sinTot > 0) R.hallazgo(`Cierres de caja sin evento \`CAJA_CERRAR\`: ${sinTot} (cajas ${listaIds(falt)}).`);
+    } catch (err) {
+      R.error(`C14.1 cierres: ${err.message}`);
+    }
+    try {
+      // Reaperturas esperadas por datos = cierres extra por caja + cajas hoy abiertas que ya tuvieron un cierre.
+      const [r] = await filas(conn,
+        'SELECT COALESCE(SUM(t.n - 1), 0) AS extra FROM (SELECT k.idCaja, COUNT(*) AS n FROM cajas_cierres k WHERE k.fecha >= ? GROUP BY k.idCaja) t', [T]);
+      const [ab] = await filas(conn,
+        'SELECT COUNT(*) AS n FROM cajas c WHERE c.finalizada = 0 AND EXISTS (SELECT 1 FROM cajas_cierres k WHERE k.idCaja = c.id AND k.fecha >= ?)', [T]);
+      const [ev] = await filas(conn, "SELECT COUNT(*) AS n FROM eventos WHERE accion = 'CAJA_REABRIR' AND entidad = 'cajas'");
+      const esperadas = Number(r.extra) + Number(ab.n);
+      const falta = Math.max(0, esperadas - Number(ev.n));
+      totalSin += falta;
+      tabla.push([`Reaperturas (derivadas: cierres extra + abiertas con cierre previo; eventos totales: ${ev.n})`, '`CAJA_REABRIR`', esperadas, falta, pct(falta, esperadas), '—']);
+      if (falta > 0) R.hallazgo(`Reaperturas deducidas de \`cajas_cierres\` (${esperadas}) mayores a eventos \`CAJA_REABRIR\` (${ev.n}).`);
+    } catch (err) {
+      R.error(`C14.1 reaperturas: ${err.message}`);
+    }
+  }
+
+  // Stock: por producto, movimientos AJUSTE / INGRESO vs eventos STOCK_AJUSTE / STOCK_INGRESO.
+  if (t.has('productos_movimientos')) {
+    for (const [motivo, accion] of [['AJUSTE', 'STOCK_AJUSTE'], ['INGRESO', 'STOCK_INGRESO']]) {
+      try {
+        const rows = await filas(conn,
+          `SELECT m.idProducto AS id, m.n AS movs, COALESCE(e.n, 0) AS eventos
+           FROM (SELECT idProducto, COUNT(*) AS n FROM productos_movimientos WHERE motivo = ? AND fecha >= ? GROUP BY idProducto) m
+           LEFT JOIN (SELECT entidadId, COUNT(*) AS n FROM eventos WHERE accion = ? AND entidad = 'productos' GROUP BY entidadId) e ON e.entidadId = m.idProducto`,
+          [motivo, T, accion]);
+        const falt = rows.filter(x => Number(x.movs) > Number(x.eventos));
+        const sinTot = falt.reduce((s, x) => s + Number(x.movs) - Number(x.eventos), 0);
+        const total = rows.reduce((s, x) => s + Number(x.movs), 0);
+        totalSin += sinTot;
+        tabla.push([`productos_movimientos motivo=${motivo} (por producto)`, `\`${accion}\``, total, sinTot, pct(sinTot, total), listaIds(falt)]);
+        if (sinTot > 0) R.hallazgo(`Movimientos de stock ${motivo} sin evento \`${accion}\`: ${sinTot} (productos ${listaIds(falt)}).`);
+      } catch (err) {
+        R.error(`C14.1 stock ${motivo}: ${err.message}`);
+      }
+    }
+  }
+  R.tabla(['Operación', 'Evento esperado', 'Total', 'Sin evento', '%', 'Ids sin evento (hasta 10)'], tabla);
+  R.linea(`**Total de operaciones sin evento (sin contar la fila informativa): ${totalSin}**`);
+
+  if (t.has('productos_movimientos')) {
+    try {
+      const otros = await filas(conn,
+        'SELECT motivo, COUNT(*) AS n FROM productos_movimientos WHERE fecha >= ? GROUP BY motivo ORDER BY n DESC', [T]);
+      R.linea('');
+      R.linea('Movimientos de stock en la ventana por `motivo` (los que no son AJUSTE/INGRESO no tienen evento propio en el código actual):');
+      R.tabla(['motivo', 'Movimientos'], otros.map(x => [x.motivo, x.n]));
+    } catch (err) {
+      R.error(`C14.1 motivos de stock: ${err.message}`);
+    }
+  }
+  try {
+    const acciones = await filas(conn, 'SELECT accion, entidad, COUNT(*) AS n FROM eventos WHERE fecha >= ? GROUP BY accion, entidad ORDER BY n DESC', [T]);
+    R.linea('Eventos de la ventana por acción (referencia para el inventario C15):');
+    R.tabla(['accion', 'entidad', 'Eventos'], acciones.map(x => [x.accion, x.entidad, x.n]));
+  } catch (err) {
+    R.error(`C14.1 acciones: ${err.message}`);
+  }
+}
+
+async function c14_2(conn, ctx, f) {
+  const R = ctx.reporte;
+  const T = f.mig.t;
+  R.linea('### C14.2 Eventos sin `idUsuario` / sin `idPuesto`');
+  R.linea('');
+  const porAccion = await filas(conn,
+    'SELECT accion, COUNT(*) AS n, SUM(idUsuario IS NULL) AS nu, SUM(idPuesto IS NULL) AS np FROM eventos WHERE fecha >= ? GROUP BY accion ORDER BY accion', [T]);
+  R.tabla(['Acción', 'Eventos', 'idUsuario NULL', '% usuario', 'idPuesto NULL', '% puesto'],
+    porAccion.map(x => [x.accion, x.n, x.nu, pct(x.nu, x.n), x.np, pct(x.np, x.n)]));
+  const semanaSql = "DATE_FORMAT(DATE_SUB(DATE(fecha), INTERVAL WEEKDAY(fecha) DAY), '%Y-%m-%d')";
+  const porSemana = await filas(conn,
+    `SELECT ${semanaSql} AS semana, COUNT(*) AS n, SUM(idUsuario IS NULL) AS nu, SUM(idPuesto IS NULL) AS np
+     FROM eventos WHERE fecha >= ? GROUP BY semana ORDER BY semana`, [T]);
+  R.linea('Por semana (lunes de la semana), todas las acciones:');
+  R.tabla(['Semana', 'Eventos', 'idUsuario NULL', '% usuario', 'idPuesto NULL', '% puesto'],
+    porSemana.map(x => [x.semana, x.n, x.nu, pct(x.nu, x.n), x.np, pct(x.np, x.n)]));
+  const cruzado = await filas(conn,
+    `SELECT accion, ${semanaSql} AS semana, COUNT(*) AS n, SUM(idUsuario IS NULL) AS nu, SUM(idPuesto IS NULL) AS np
+     FROM eventos WHERE fecha >= ? GROUP BY accion, semana HAVING nu > 0 OR np > 0 ORDER BY (nu + np) DESC LIMIT 25`, [T]);
+  if (cruzado.length) {
+    R.linea('Acción × semana con NULL (top 25 por cantidad de NULL):');
+    R.tabla(['Acción', 'Semana', 'Eventos', 'idUsuario NULL', 'idPuesto NULL'], cruzado.map(x => [x.accion, x.semana, x.n, x.nu, x.np]));
+  }
+  const conNull = porAccion.filter(x => Number(x.nu) > 0 || Number(x.np) > 0);
+  if (conNull.length) R.hallazgo(`Acciones con eventos sin usuario o sin puesto: ${conNull.map(x => `${x.accion} (u=${x.nu}, p=${x.np} de ${x.n})`).join('; ')}.`);
+}
+
+async function c14_3(conn, ctx) {
+  const R = ctx.reporte;
+  R.linea('### C14.3 Tamaño de `eventos` (para la decisión de retención)');
+  R.linea('');
+  const [{ filasTotal }] = await filas(conn, 'SELECT COUNT(*) AS filasTotal FROM eventos');
+  const [tam] = await filas(conn,
+    "SELECT DATA_LENGTH, INDEX_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'eventos'");
+  const porDia = await filas(conn,
+    "SELECT DATE_FORMAT(DATE(fecha), '%Y-%m-%d') AS d, COUNT(*) AS n FROM eventos GROUP BY d ORDER BY d");
+  const mb = (b) => (Number(b) / 1048576).toFixed(2);
+  R.linea(`Filas: ${filasTotal} · datos: ${mb(tam.DATA_LENGTH)} MB · índices: ${mb(tam.INDEX_LENGTH)} MB · total: ${mb(Number(tam.DATA_LENGTH) + Number(tam.INDEX_LENGTH))} MB`);
+  if (porDia.length) {
+    const max = porDia.reduce((a, b) => (Number(b.n) > Number(a.n) ? b : a));
+    const dias = Math.round((new Date(porDia[porDia.length - 1].d) - new Date(porDia[0].d)) / 86400000) + 1;
+    R.linea(`Días con eventos: ${porDia.length} (rango ${porDia[0].d} a ${porDia[porDia.length - 1].d}, ${dias} días corridos) · promedio por día con actividad: ${(Number(filasTotal) / porDia.length).toFixed(1)} · promedio por día corrido: ${(Number(filasTotal) / dias).toFixed(1)} · máximo en un día: ${max.n} (${max.d})`);
+    R.linea(`Peso medio por fila: ${((Number(tam.DATA_LENGTH) + Number(tam.INDEX_LENGTH)) / Number(filasTotal)).toFixed(0)} bytes (datos + índices).`);
+  }
+}
+
+async function c14_4(conn, ctx) {
+  const R = ctx.reporte;
+  R.linea('### C14.4 Stock: `productos.cantidad` vs Σ `cantidadDelta`');
+  R.linea('');
+  R.linea('(C10 no mide esto; solo cuenta negativos y decimales.) Productos con al menos un movimiento: se compara `cantidad` contra la suma de deltas (el saldo inicial de la migration `productos_movimientos_saldo_inicial` es un movimiento más) y contra la `cantidadResultante` del último movimiento.');
+  R.linea('');
+  const rows = await filas(conn,
+    `SELECT p.id, p.cantidad, s.suma, u.cantidadResultante AS ultimo
+     FROM productos p
+     JOIN (SELECT idProducto, SUM(cantidadDelta) AS suma, MAX(id) AS maxId FROM productos_movimientos GROUP BY idProducto) s ON s.idProducto = p.id
+     JOIN productos_movimientos u ON u.id = s.maxId`);
+  const [{ sinMov }] = await filas(conn,
+    'SELECT COUNT(*) AS sinMov FROM productos p WHERE NOT EXISTS (SELECT 1 FROM productos_movimientos m WHERE m.idProducto = p.id)');
+  const noCuadra = rows.filter(x => Math.abs(Number(x.cantidad) - Number(x.suma)) > 0.0005);
+  const ultimoMal = rows.filter(x => Math.abs(Number(x.cantidad) - Number(x.ultimo)) > 0.0005);
+  R.linea(`Productos con movimientos: ${rows.length} · **no cuadran con Σ deltas: ${noCuadra.length}** · no cuadran con el último \`cantidadResultante\`: ${ultimoMal.length} · productos sin ningún movimiento: ${sinMov}`);
+  if (noCuadra.length) {
+    R.tabla(['Producto', 'cantidad', 'Σ deltas', 'diferencia'],
+      noCuadra.sort((a, b) => Math.abs(b.cantidad - b.suma) - Math.abs(a.cantidad - a.suma)).slice(0, 10)
+        .map(x => [x.id, Number(x.cantidad), Number(x.suma), Number((x.cantidad - x.suma).toFixed(3))]));
+    R.hallazgo(`${noCuadra.length} producto(s) con \`cantidad\` distinta de la suma de sus movimientos.`);
+  }
+}
+
+async function checkC14(conn, ctx) {
+  const R = ctx.reporte;
+  const mig = ctx.columnas.has('knex_migrations') ? await fechaMigration(conn, MIG_EVENTOS) : null;
+  if (!mig) {
+    R.linea('`eventos` no instalada (no está la migration `' + MIG_EVENTOS + '` en `knex_migrations`).');
+    return;
+  }
+  R.linea(`Deploy de \`eventos\` en esta base: migration \`${MIG_EVENTOS}\` corrida el **${mig.t}**.`);
+  R.linea('');
+  if (!ctx.columnas.has('eventos')) {
+    R.hallazgo('La tabla `eventos` no existe.');
+    return;
+  }
+  await correrPartes(conn, ctx, { mig }, [['C14.1', c14_1], ['C14.2', c14_2], ['C14.3', c14_3], ['C14.4', c14_4]]);
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -1369,6 +1917,8 @@ const CHECKS = [
   ['C10', 'Stock', checkC10],
   ['C11', 'Foreign keys existentes', checkC11],
   ['C12', 'Caja (3.4-0)', checkC12],
+  ['C13', 'Verificación de la caja nueva (3.5-0)', checkC13],
+  ['C14', 'Cobertura de auditoría en datos (3.5-0)', checkC14],
 ];
 
 async function main() {

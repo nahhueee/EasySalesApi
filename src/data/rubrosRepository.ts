@@ -143,9 +143,10 @@ class RubrosRepository{
         const connection = await db.getConnection();
 
         try {
-            // Reasignamos a "Sin asignar" (id 0) los productos que quedarían huérfanos
+            // Los productos de la categoría quedan "sin categoría" (NULL; desde la Fase 3.5, antes 0): idCategoria
+            // tiene FK a categorias y el DELETE de abajo fallaría con 1451 si no se reasignan antes.
             const [result]: any = await connection.query(
-                "UPDATE productos SET idCategoria = 0 WHERE idCategoria = ?", [id]);
+                "UPDATE productos SET idCategoria = NULL WHERE idCategoria = ?", [id]);
             const productosReasignados = result.affectedRows || 0;
 
             await connection.query("DELETE FROM categorias WHERE id = ?", [id]);

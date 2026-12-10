@@ -20,6 +20,8 @@
 const path = require('path');
 const fs = require('fs');
 const knexLib = require('knex');
+// Fase 3.5-A: toda conexión que migra fuerza InnoDB por sesión (helper compartido, ver src/db/helpers/sesionInnoDB.js).
+const { afterCreateInnoDB } = require('../../src/db/helpers/sesionInnoDB');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const CONFIG_PATH = path.resolve(REPO_ROOT, `config.${process.env.NODE_ENV || 'pc'}.json`);
@@ -79,6 +81,7 @@ async function main() {
       password: credenciales.password,
       database: args.db,
     },
+    pool: { afterCreate: afterCreateInnoDB },
     migrations: { directory: MIGRATIONS_DIR },
   });
 

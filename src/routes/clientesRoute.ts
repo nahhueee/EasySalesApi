@@ -1,4 +1,5 @@
 import {ClientesRepo} from '../data/clientesRepository';
+import { responderErrorFk } from '../utils/errorFk';
 import {PadronServ} from '../services/padronService';
 import {Router, Request, Response} from 'express';
 import logger from '../logger/loggerGeneral';
@@ -67,6 +68,8 @@ router.delete('/eliminar/:id', async (req:Request, res:Response) => {
         res.json(await ClientesRepo.Eliminar(req.params.id));
 
     } catch(error:any){
+        // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.
+        if (responderErrorFk(error, res)) return;
         let msg = "Error al intentar eliminar el cliente.";
         logger.error(msg + " " + error.message);
         res.status(500).send(msg);

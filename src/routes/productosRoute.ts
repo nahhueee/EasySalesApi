@@ -1,4 +1,5 @@
 import { ProductosRepo } from '../data/productosRepository';
+import { responderErrorFk } from '../utils/errorFk';
 import { RubrosRepo } from '../data/rubrosRepository';
 import { ProveedoresRepo } from '../data/proveedoresRepository';
 import { ProductosProveedoresRepo } from '../data/productosProveedoresRepository';
@@ -205,7 +206,7 @@ router.post('/actualizar-varios', async (req:Request, res:Response) => {
         // PR 1.3 (handoff_repuestos_fases1_2_3.md) — categoria/proveedor vienen como texto desde
         // el Excel (columnas opcionales). Se resuelven a ids de una sola vez para todo el lote,
         // no una consulta por fila. Si un producto no trae la columna, sigue el comportamiento
-        // de hoy (idCategoria = 0 / idProveedor = null vía "|| 0" / "|| null" en el repo).
+        // de hoy (idCategoria / idProveedor = null vía "|| null" en el repo; desde la Fase 3.5 "sin categoría" es NULL, no 0).
         // categoriaExcel/proveedorExcel: nombre en texto tal como vino de la columna del Excel
         // (ver Producto.ts). No confundir con `categoria`/`categoriaNombre` del modelo, que son
         // el objeto/nombre de solo lectura que viene del JOIN al leer productos existentes.
@@ -371,6 +372,8 @@ router.delete('/proveedores/eliminar/:id', async (req:Request, res:Response) => 
         res.json(await ProductosProveedoresRepo.Eliminar(Number(req.params.id)));
 
     } catch(error:any){
+        // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.
+        if (responderErrorFk(error, res)) return;
         let msg = "Error al quitar el proveedor del producto.";
         logger.error(msg + " " + error.message);
         res.status(500).send(msg);
@@ -404,6 +407,8 @@ router.delete('/eliminar/:id', async (req:Request, res:Response) => {
         res.json(await ProductosRepo.Eliminar(req.params.id));
 
     } catch(error:any){
+        // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.
+        if (responderErrorFk(error, res)) return;
         let msg = "Error al intentar eliminar el producto.";
         logger.error(msg + " " + error.message);
         res.status(500).send(msg);

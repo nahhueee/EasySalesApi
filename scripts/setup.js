@@ -21,6 +21,8 @@ async function setup() {
       "src/certs/test",
       "src/db/seeds",
       "src/db/tasks",
+      "src/db/helpers",
+      "src/db/catalogo",
       "src/fonts",
       "src/temp",
       "src/tokens",
@@ -70,6 +72,15 @@ async function setup() {
 
     if (await fs.pathExists(tasksSrc)) {
       await fs.copy(tasksSrc, tasksDest);
+    }
+
+    // Fase 3.5: las migrations (JS, no las compila tsc) requieren estos dos directorios. Si no viajan, TODA la
+    // cadena de migrations falla con "Cannot find module" y el updater revierte la release.
+    for (const dir of ["src/db/helpers", "src/db/catalogo"]) {
+      const origen = path.join(ROOT, dir);
+      if (await fs.pathExists(origen)) {
+        await fs.copy(origen, path.join(DIST_DIR, dir));
+      }
     }
 
     // node_modules NO se copia acá a propósito: este setup.js corre como parte de

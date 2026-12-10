@@ -15,11 +15,13 @@ export type AccionEvento =
     | 'STOCK_AJUSTE' | 'STOCK_INGRESO'
     | 'PARAMETROS_COMERCIO_ACTUALIZAR' | 'PARAMETROS_COMERCIO_IMPORTAR'
     | 'PEDIDO_CREAR' | 'PEDIDO_EDITAR' | 'PEDIDO_ESTADO' | 'PEDIDO_CANCELAR' | 'PEDIDO_ENTREGAR'|'PEDIDO_PAGO'|'PEDIDO_PAGO_ANULAR'
-    | 'PRODUCTOS_EXPORTAR'; // handoff_filtros_export_productos_v2.md §4.3
+    | 'PRODUCTOS_EXPORTAR' // handoff_filtros_export_productos_v2.md §4.3
+    | 'DATOS_PADRE_RECREADO'; // Fase 3.5-B: padre huérfano recreado dado de baja (lo escribe la migration, no la app)
 
 export type EntidadEvento =
     | 'ventas' | 'notas_credito' | 'cajas' | 'cajas_movimientos'
-    | 'cuenta_corriente' | 'proveedores' | 'usuarios' | 'productos' | 'parametros' | 'pedidos';
+    | 'cuenta_corriente' | 'proveedores' | 'usuarios' | 'productos' | 'parametros' | 'pedidos'
+    | 'clientes'; // Fase 3.5-B
 
 /** Quién y desde dónde. null = "no se sabe" (nunca se completa con session.json). */
 export interface Auditoria {

@@ -1,4 +1,5 @@
 import { ListasRepo } from '../data/listasRepository';
+import { responderErrorFk } from '../utils/errorFk';
 import { Router, Request, Response } from 'express';
 import logger from '../logger/loggerGeneral';
 
@@ -39,6 +40,8 @@ router.delete('/eliminar/:id', async (req: Request, res: Response) => {
     try {
         res.json(await ListasRepo.Eliminar(Number(req.params.id)));
     } catch (error: any) {
+        // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.
+        if (responderErrorFk(error, res)) return;
         const msg = "Error al dar de baja la lista de precios.";
         logger.error(msg + " " + error.message);
         res.status(500).send(msg);

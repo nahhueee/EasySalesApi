@@ -1,4 +1,5 @@
 import {ProveedoresRepo} from '../data/proveedoresRepository';
+import { responderErrorFk } from '../utils/errorFk';
 import {ProveedorCuentaRepo} from '../data/proveedorCuentaRepository';
 import {PadronServ} from '../services/padronService';
 import {Router, Request, Response} from 'express';
@@ -101,6 +102,8 @@ router.delete('/eliminar/:id', async (req:Request, res:Response) => {
         res.json(await ProveedoresRepo.Eliminar(req.params.id));
 
     } catch(error:any){
+        // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.
+        if (responderErrorFk(error, res)) return;
         let msg = "Error al intentar eliminar el proveedor.";
         logger.error(msg + " " + error.message);
         res.status(500).send(msg);

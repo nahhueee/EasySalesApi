@@ -532,7 +532,7 @@ class ProductosRepository{
                                 data.unidad,
                                 data.imagen,
                                 data.soloPrecio ? 1 : 0,
-                                data.idCategoria || 0,
+                                data.idCategoria || null,
                                 data.idProveedor || null,
                                 // Rubro repuestos (Fase 2 PR 2.1) - texto libre, null cuando no aplica.
                                 data.marca || null,
@@ -636,7 +636,7 @@ class ProductosRepository{
                                 data.unidad,
                                 data.imagen,
                                 data.soloPrecio ? 1 : 0,
-                                data.idCategoria || 0,
+                                data.idCategoria || null,
                                 data.idProveedor || null,
                                 // Rubro repuestos (Fase 2 PR 2.1) - texto libre, null cuando no aplica.
                                 data.marca || null,
@@ -862,6 +862,7 @@ class ProductosRepository{
 
     //Relacionar un producto a una categoría con un solo click desde el modal de categorías —
     //update puntual, no pasa por Modificar() para no tener que mandar precios/costo/etc.
+    //Fase 3.5: "sin categoría" es NULL (antes 0). idCategoria tiene FK a categorias, y 0 no existe ahí.
     async AsignarCategoria(data:any): Promise<string>{
         const connection = await db.getConnection();
 
@@ -870,7 +871,7 @@ class ProductosRepository{
                               idCategoria = ?
                               WHERE id = ?`;
 
-            const parametros = [data.idCategoria || 0, data.idProducto];
+            const parametros = [data.idCategoria || null, data.idProducto];
 
             await connection.query(consulta, parametros);
             return "OK";
@@ -883,9 +884,8 @@ class ProductosRepository{
     }
 
     // Relacionar un producto a un proveedor desde el modal de proveedores (Fase 4, PR 8) —
-    // espejo de AsignarCategoria, con la diferencia de NULL en vez de 0: productos.idCategoria
-    // usa 0 + fila sintética "Sin asignar" porque no hay FK real; idProveedor SÍ tiene FK
-    // (ver migración 20260817120000_productos_id_proveedor.js), así que "sin asignar" es NULL.
+    // espejo de AsignarCategoria. Desde la Fase 3.5 las dos columnas tienen FK real y "sin asignar" es NULL
+    // en ambas (antes idCategoria usaba 0; ver migración 20260817120000_productos_id_proveedor.js).
     async AsignarProveedor(data:any): Promise<string>{
         const connection = await db.getConnection();
 
@@ -1321,8 +1321,9 @@ async function ObtenerQuery(filtros:any,esTotal:boolean,idListaDefault:number):P
         // Todos opcionales: si no vienen, la query es la misma de antes (CA-01).
 
         // Categorías multi. "Sin asignar" (id 1) es todo producto cuya categoría no existe: la pantalla lo
-        // muestra así porque el LEFT JOIN de abajo (c.id <> 1) no trae nombre. Incluye idCategoria 0 (lo que
-        // guardan el alta y la modificación sin categoría), NULL y categorías borradas (D34, CA-04b).
+        // muestra así porque el LEFT JOIN de abajo (c.id <> 1) no trae nombre. Desde la Fase 3.5 "sin categoría" es
+        // NULL (el alta y la modificación ya no guardan 0). Se siguen aceptando 0 y categorías inexistentes mientras
+        // la migration 3.5-B no corrió (código nuevo contra schema viejo, handoff §9.0); con las FKs ya no existen.
         if (Array.isArray(filtros.idCategorias)) {
             const idsCat = filtros.idCategorias.map(Number).filter((n:number) => Number.isFinite(n));
             if (idsCat.length > 0) {

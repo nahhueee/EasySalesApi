@@ -1,4 +1,5 @@
 import {EtiquetasRepo} from '../data/etiquetasRepository';
+import { responderErrorFk } from '../utils/errorFk';
 import {Router, Request, Response} from 'express';
 import logger from '../logger/loggerGeneral';
 import { v4 as uuid } from 'uuid';
@@ -73,6 +74,8 @@ router.delete('/eliminar/:id', async (req:Request, res:Response) => {
         res.json(await EtiquetasRepo.Eliminar(req.params.id));
 
     } catch(error:any){
+        // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.
+        if (responderErrorFk(error, res)) return;
         let msg = "Error al intentar eliminar una etiqueta.";
         logger.error(msg + " " + error.message);
         res.status(500).send(msg);

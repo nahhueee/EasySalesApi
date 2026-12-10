@@ -116,11 +116,14 @@ describe('listado completo', () => {
 
   // CA-29: el modelo Producto hace parseFloat() de porcentaje/redondeo/precio, que con NULL da NaN.
   // SheetJS escribe <v>NaN</v> y Excel abre el archivo con "Hemos encontrado un problema con contenido".
+  // CAMBIO DE REGLA (handoff_fase3_5_abc_integridad.md §9.3, 2026-12-09): productos.cantidad pasó a NOT NULL DEFAULT 0
+  // (un NULL ahí rompía el stock del producto). El fixture ya no puede traer cantidad NULL; el caso que este test
+  // protege (costo/precio/redondeo/porcentaje NULL -> NaN en parseFloat) sigue intacto.
   test('CA-29: ninguna celda numérica es NaN ni Infinity (Excel lo rechaza)', async () => {
     await insertar(
       `INSERT INTO productos (codigo, nombre, cantidad, tipoPrecio, sumarIva, costo, precio, redondeo, porcentaje,
          vencimiento, faltante, unidad, imagen, soloPrecio, idCategoria, fechaBaja, idProveedor)
-       VALUES ('T-NULOS', 'EXPORT NULOS', NULL, '$', 0, NULL, NULL, NULL, NULL, NULL, 0, 'UNI', NULL, 0, 1, NULL, NULL)`);
+       VALUES ('T-NULOS', 'EXPORT NULOS', 0, '$', 0, NULL, NULL, NULL, NULL, NULL, 0, 'UNI', NULL, 0, 1, NULL, NULL)`);
 
     const casos = [
       { plantilla: 'listado_completo', formato: 'xlsx', filtro: {} },

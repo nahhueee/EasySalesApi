@@ -129,6 +129,19 @@ export enum CodigoError {
   OPERACION_CONCURRENTE = 'OPERACION_CONCURRENTE',
 
   /**
+   * Se intentó borrar un registro del que otros datos dependen (error 1451 de MySQL, FK RESTRICT). Fase 3.5-C.
+   * Severidad: BAJA — regla de integridad esperada; el usuario la ve en pantalla.
+   */
+  REGISTRO_EN_USO = 'REGISTRO_EN_USO',
+
+  /**
+   * Se intentó guardar algo que apunta a un registro que no existe (error 1452 de MySQL, FK). Fase 3.5-C.
+   * Antes de las FKs esto pasaba en silencio y dejaba un huérfano.
+   * Severidad: BAJA — normalmente es un dato desactualizado en pantalla (otro puesto lo borró).
+   */
+  REFERENCIA_INEXISTENTE = 'REFERENCIA_INEXISTENTE',
+
+  /**
    * Al cerrar una caja, cajas.ventas (acumulador) no coincide con la suma recalculada de sus ventas.
    * No bloquea el cierre. Fase 3.4-A. Se loguea con logger.error (el transporte a AdminServer solo
    * escucha nivel error) para que Nahu vea en el panel de flota qué comercios tienen desvíos.
@@ -247,6 +260,8 @@ export const SEVERIDAD: Record<CodigoError, Severidad> = {
   [CodigoError.VENTA_YA_ANULADA]:          'BAJA',
   [CodigoError.CAJA_CERRADA]:              'BAJA',
   [CodigoError.OPERACION_CONCURRENTE]:     'BAJA',
+  [CodigoError.REGISTRO_EN_USO]:           'BAJA',
+  [CodigoError.REFERENCIA_INEXISTENTE]:    'BAJA',
   [CodigoError.CAJA_DESVIO_VENTAS]:        'MEDIA',
   [CodigoError.INTERNAL_ERROR]:            'ALTA',
   [CodigoError.FRONT_ERROR]:               'MEDIA',

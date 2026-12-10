@@ -62,7 +62,8 @@ class StockRepository {
         const auditoria = auditoriaDesde(mov.auditoria?.usuarioId, mov.auditoria?.puestoId);
 
         await connection.query(
-            'UPDATE productos SET cantidad = cantidad + ? WHERE id = ?',
+            // COALESCE: con cantidad NULL (4 productos en la flota, Fase 3.5 §9.3) `NULL + delta` da NULL y el stock nunca se movía.
+            'UPDATE productos SET cantidad = COALESCE(cantidad, 0) + ? WHERE id = ?',
             [redondear3(delta), mov.idProducto]
         );
 

@@ -83,15 +83,22 @@ describe('categorías', () => {
   // CA-04b (D34, bug encontrado por Nahu 2026-12-02): el alta y la modificación guardan
   // idCategoria = 0 cuando no hay categoría (productosRepository: `data.idCategoria || 0`), y la
   // pantalla muestra "Sin asignar" para toda categoría que no existe. El filtro tiene que coincidir.
-  test('CA-04b: sin asignar incluye idCategoria 0 y categorías inexistentes', async () => {
+  //
+  // CAMBIO DE REGLA (handoff_fase3_5_abc_integridad.md §3.1, §3.2 y §4.1, 2026-12-09): "sin categoría" es NULL y
+  // productos.idCategoria tiene FK a categorias, así que ya no puede existir un 0 ni una categoría inexistente (el
+  // INSERT falla con 1452). Los dos casos del test se reproducen ahora por el camino real: "sin categoría" = NULL, y
+  // "categoría borrada" = borrar la categoría por la API (los productos quedan en NULL).
+  test('CA-04b: sin asignar incluye idCategoria NULL y los productos de una categoría borrada', async () => {
     const pCero = await insertar(
       `INSERT INTO productos (codigo, nombre, cantidad, tipoPrecio, sumarIva, costo, precio, redondeo, porcentaje,
          vencimiento, faltante, unidad, imagen, soloPrecio, idCategoria, fechaBaja, idProveedor)
-       VALUES ('T-CAT0', 'CATEGORIA CERO', 1, '$', 0, 10, 20, 0, NULL, NULL, 0, 'UNI', NULL, 0, 0, NULL, NULL)`);
+       VALUES ('T-CAT0', 'CATEGORIA NULL', 1, '$', 0, 10, 20, 0, NULL, NULL, 0, 'UNI', NULL, 0, NULL, NULL, NULL)`);
+    const catBorrada = await insertar(`INSERT INTO categorias (nombre, color) VALUES ('BORRADA TEST', NULL)`);
     const pHuerfano = await insertar(
       `INSERT INTO productos (codigo, nombre, cantidad, tipoPrecio, sumarIva, costo, precio, redondeo, porcentaje,
          vencimiento, faltante, unidad, imagen, soloPrecio, idCategoria, fechaBaja, idProveedor)
-       VALUES ('T-CATX', 'CATEGORIA BORRADA', 1, '$', 0, 10, 20, 0, NULL, NULL, 0, 'UNI', NULL, 0, 999999, NULL, NULL)`);
+       VALUES ('T-CATX', 'CATEGORIA BORRADA', 1, '$', 0, 10, 20, 0, NULL, NULL, 0, 'UNI', NULL, 0, ?, NULL, NULL)`, [catBorrada]);
+    expect((await api.delete(`/rubros/eliminar/${catBorrada}`)).status).toBe(200);
 
     const sinAsignar = ids(await obtener({ idCategorias: [1] }));
     expect(sinAsignar).toEqual(expect.arrayContaining([pCero, pHuerfano]));
