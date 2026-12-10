@@ -135,6 +135,18 @@ export enum CodigoError {
   REGISTRO_EN_USO = 'REGISTRO_EN_USO',
 
   /**
+   * No se puede dar de baja un proveedor con saldo distinto de 0 en su cuenta (deuda o a favor).
+   * Severidad: BAJA — regla de negocio esperada; el usuario la ve en pantalla.
+   */
+  PROVEEDOR_CON_SALDO = 'PROVEEDOR_CON_SALDO',
+
+  /**
+   * No se puede dar de baja un proveedor que todavía tiene productos activos asociados.
+   * Severidad: BAJA — regla de negocio esperada; el usuario la ve en pantalla.
+   */
+  PROVEEDOR_CON_PRODUCTOS = 'PROVEEDOR_CON_PRODUCTOS',
+
+  /**
    * Se intentó guardar algo que apunta a un registro que no existe (error 1452 de MySQL, FK). Fase 3.5-C.
    * Antes de las FKs esto pasaba en silencio y dejaba un huérfano.
    * Severidad: BAJA — normalmente es un dato desactualizado en pantalla (otro puesto lo borró).
@@ -261,6 +273,8 @@ export const SEVERIDAD: Record<CodigoError, Severidad> = {
   [CodigoError.CAJA_CERRADA]:              'BAJA',
   [CodigoError.OPERACION_CONCURRENTE]:     'BAJA',
   [CodigoError.REGISTRO_EN_USO]:           'BAJA',
+  [CodigoError.PROVEEDOR_CON_SALDO]:       'BAJA',
+  [CodigoError.PROVEEDOR_CON_PRODUCTOS]:   'BAJA',
   [CodigoError.REFERENCIA_INEXISTENTE]:    'BAJA',
   [CodigoError.CAJA_DESVIO_VENTAS]:        'MEDIA',
   [CodigoError.INTERNAL_ERROR]:            'ALTA',

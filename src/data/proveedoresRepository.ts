@@ -2,15 +2,20 @@ import db from '../db';
 import { ResultSetHeader } from 'mysql2';
 import { Proveedor } from '../models/Proveedor';
 import { ProveedorCuentaRepo } from './proveedorCuentaRepository';
+import { EventosRepo } from './eventosRepository';
+import { AppError } from '../logger/AppError';
+import { CodigoError } from '../logger/CodigosError';
+import { Auditoria } from '../models/Evento';
+import { SIN_AUDITORIA } from '../utils/auditoria';
 
 // Espejo de clientesRepository.ts, simplificado a propósito (documentos/plan_proveedores.md §4.1,
 // handoff_proveedores_fase0_1.md PR3):
 // - Sin validación de consistencia fiscal ni unicidad de nombre/CUIT: a un proveedor no se le
 //   factura, y "nombre de fiambre" (ej. "El de las gaseosas") puede repetirse sin problema.
 // - Baja lógica siempre (sin la rama condicional de clientesRepository.Eliminar que decide
-//   entre baja y borrado físico según si hay movimientos en el ledger): acá el ledger recién
-//   se crea en Fase 2, así que hoy no hay nada que auditar todavía, pero mantenemos un solo
-//   camino simple para no tener que revisitar esto cuando el ledger exista.
+//   entre baja y borrado físico según si hay movimientos en el ledger). Desde
+//   handoff_proveedores_baja_bloqueo_auditoria.md la baja se BLOQUEA si el proveedor tiene saldo
+//   distinto de 0 o productos activos asociados, y se audita (PROVEEDOR_BAJA).
 class ProveedoresRepository{
 
     //#region OBTENER
@@ -192,15 +197,68 @@ class ProveedoresRepository{
         }
     }
 
-    async Eliminar(id:string): Promise<string>{
+    async Eliminar(id:string, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
 
         try {
+            await connection.beginTransaction();
+
+            const [filas] = await connection.query<any[]>("SELECT id, nombre, fechaBaja FROM proveedores WHERE id = ? FOR UPDATE", [id]);
+            const proveedor = filas[0];
+            if (!proveedor) {
+                await connection.rollback();
+                throw new AppError(CodigoError.NOT_FOUND, "El proveedor no existe.", 404,
+                    { modulo: 'proveedoresRepository.Eliminar', id });
+            }
+            // Idempotente: ya estaba dado de baja → no cambia nada ni duplica el evento.
+            if (proveedor.fechaBaja != null) {
+                await connection.commit();
+                return "OK";
+            }
+
+            // Saldo = el del último movimiento del ledger (misma regla que ProveedorCuentaRepo.ObtenerSaldo).
+            const [movs] = await connection.query<any[]>(
+                "SELECT saldo FROM proveedor_cuenta_movimientos WHERE idProveedor = ? ORDER BY id DESC LIMIT 1", [id]);
+            const saldo = movs.length > 0 ? Math.round(parseFloat(movs[0].saldo) * 100) / 100 : 0;
+            if (saldo !== 0) {
+                await connection.rollback();
+                const detalle = saldo > 0 ? `un saldo de $${saldo}` : `un saldo a favor de $${Math.abs(saldo)}`;
+                throw new AppError(CodigoError.PROVEEDOR_CON_SALDO,
+                    `No se puede dar de baja a ${proveedor.nombre}: tiene ${detalle} en su cuenta. Dejá la cuenta en $0 antes de darlo de baja.`, 409,
+                    { modulo: 'proveedoresRepository.Eliminar', id, saldo });
+            }
+
+            // Productos activos asociados: por la tabla multi-proveedor o por el espejo productos.idProveedor.
+            const [prods] = await connection.query<any[]>(
+                `SELECT COUNT(*) AS n FROM productos pr
+                  WHERE pr.fechaBaja IS NULL
+                    AND (pr.idProveedor = ? OR EXISTS (SELECT 1 FROM productos_proveedores pp WHERE pp.idProducto = pr.id AND pp.idProveedor = ?))`,
+                [id, id]);
+            const nProductos = Number(prods[0].n);
+            if (nProductos > 0) {
+                await connection.rollback();
+                throw new AppError(CodigoError.PROVEEDOR_CON_PRODUCTOS,
+                    `No se puede dar de baja a ${proveedor.nombre}: tiene ${nProductos} producto(s) asociado(s). Reasignalos o dalos de baja primero.`, 409,
+                    { modulo: 'proveedoresRepository.Eliminar', id, nProductos });
+            }
+
             await connection.query("UPDATE proveedores SET fechaBaja = NOW() WHERE id = ?", [id]);
 
+            await EventosRepo.Registrar(connection, {
+                accion: 'PROVEEDOR_BAJA',
+                entidad: 'proveedores',
+                entidadId: Number(id),
+                datosAntes: { nombre: proveedor.nombre, saldo },
+                descripcion: `Dar de baja proveedor ${proveedor.nombre} (nro ${id})`,
+                auditoria,
+            });
+
+            await connection.commit();
             return "OK";
 
         } catch (error:any) {
+            // rollback idempotente: si ya se hizo arriba (AppError), este falla en silencio.
+            try { await connection.rollback(); } catch { /* ya cerrada */ }
             throw error;
         } finally{
             connection.release();

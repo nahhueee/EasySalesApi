@@ -2,9 +2,10 @@ import {ProveedoresRepo} from '../data/proveedoresRepository';
 import { responderErrorFk } from '../utils/errorFk';
 import {ProveedorCuentaRepo} from '../data/proveedorCuentaRepository';
 import {PadronServ} from '../services/padronService';
-import {Router, Request, Response} from 'express';
+import {Router, Request, Response, NextFunction} from 'express';
+import { AppError } from '../logger/AppError';
 import logger from '../logger/loggerGeneral';
-import { datosAuditoria } from '../utils/auditoria';
+import { datosAuditoria, auditoriaDesdeRequest } from '../utils/auditoria';
 import { TienePermisoBackend, PuedeRegistrarPagoProveedor } from '../utils/permisos';
 import { ID_TIPO_PAGO_EFECTIVO } from '../data/cuentasCorsRepository';
 const router : Router  = Router();
@@ -97,11 +98,13 @@ router.put('/modificar', async (req:Request, res:Response) => {
     }
 });
 
-router.delete('/eliminar/:id', async (req:Request, res:Response) => {
+router.delete('/eliminar/:id', async (req:Request, res:Response, next:NextFunction) => {
     try{
-        res.json(await ProveedoresRepo.Eliminar(req.params.id));
+        res.json(await ProveedoresRepo.Eliminar(req.params.id, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
+        // Reglas de negocio (saldo, productos, no existe): AppError → errorMiddleware → { code, message } con su status.
+        if (error instanceof AppError) return next(error);
         // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.
         if (responderErrorFk(error, res)) return;
         let msg = "Error al intentar eliminar el proveedor.";
