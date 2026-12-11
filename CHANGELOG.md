@@ -101,3 +101,11 @@ _(sin entradas registradas para esta versión)_
 **Mejoras**
 - impresion termica directa ESC/POS para tickets 80mm (modoImpresion, umbral, avance, ancho en parametros_impresion; mupdf 1.28.6; el release requiere npm install)
 
+## 2.9.5 — 2026-12-11
+
+**Mejoras**
+- mejoras internas de integridad de datos: todas las tablas InnoDB, FKs sobre las relaciones legacy, productos sin categoria valida pasan a "Sin categoria" (NULL)
+- baja de proveedor: se bloquea si tiene saldo o productos activos y queda auditada (PROVEEDOR_BAJA)
+- auditoría de altas, modificaciones y bajas de productos, clientes, proveedores y usuarios; cambio masivo de precios en una sola transacción con un evento; cambios de configuración auditados
+- limpieza: se eliminó PUT /movimientos/eliminar y la tabla usuarios_movimientos
+
