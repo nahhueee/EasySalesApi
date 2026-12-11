@@ -185,8 +185,9 @@ describe('Anular pago a cuenta', () => {
     expect(anular.status).toBe(200);
     expect(JSON.stringify(anular.body)).toMatch(/seña de pedido/i);
     const eliminar = await api.put('/movimientos/eliminar', { id: mov.id, idCaja: CAJA, monto: 300, tipoMovimiento: 'ENTRADA' });
-    expect(eliminar.status).toBe(200);
-    expect(JSON.stringify(eliminar.body)).toMatch(/seña de pedido/i);
+    // Cambio de regla pedido en documentos/handoff_fase3_5_de_eventos_limpieza.md §4 #1 (2026-12-10): PUT /movimientos/eliminar
+    // se borró; ya no hay un segundo camino por el que una seña pueda tocarse. Antes respondía 200 con este mismo texto.
+    expect(eliminar.status).toBe(404);
 
     const movs = await movimientosDePedido(id);
     expect(movs).toHaveLength(1);

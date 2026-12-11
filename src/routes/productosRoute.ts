@@ -4,12 +4,16 @@ import { RubrosRepo } from '../data/rubrosRepository';
 import { ProveedoresRepo } from '../data/proveedoresRepository';
 import { ProductosProveedoresRepo } from '../data/productosProveedoresRepository';
 import { ImportacionCostosRepo } from '../data/importacionCostosRepository';
-import {Router, Request, Response} from 'express';
+import {Router, Request, Response, NextFunction} from 'express';
+import { AppError } from '../logger/AppError';
 import logger from '../logger/loggerGeneral';
 import { ExportProductosServ, ExportLimiteExcedidoError, ExportInvalidoError } from '../services/exportProductosService';
 import { datosAuditoria, auditoriaDesdeRequest } from '../utils/auditoria';
 import { StockRepo } from '../data/stockRepository';
 const router : Router  = Router();
+
+// Más altas que esto en un mismo lote de importación = un solo evento PRODUCTOS_IMPORTAR (handoff 3.5-DE §3.1).
+const UMBRAL_IMPORTACION_RESUMEN = 50;
 
 //#region OBTENER
 // Rubro repuestos (handoff_repuestos_fases1_2_3.md, Fase 2 PR 2.2) — alimenta el autocomplete
@@ -225,12 +229,18 @@ router.post('/actualizar-varios', async (req:Request, res:Response) => {
             if (prod.proveedorExcel) prod.idProveedor = mapaProveedores.get(normalizar(prod.proveedorExcel));
         }
 
+        // handoff_fase3_5_de §3.1: hasta UMBRAL_IMPORTACION_RESUMEN altas, un PRODUCTO_CREAR por producto; más que eso,
+        // un solo PRODUCTOS_IMPORTAR al final (cantidad y rango de ids).
+        const resumir = productos.length > UMBRAL_IMPORTACION_RESUMEN;
+        const codigosInsertados: string[] = [];
+
         for (const [i, prod] of productos.entries()) {
             try {
             const existente = await ProductosRepo.ValidarCodigo(prod);
             if (existente==0) {
                 prod.observacionStock = 'Importación desde Excel';
-                await ProductosRepo.Agregar(prod, auditoria);
+                await ProductosRepo.Agregar(prod, auditoria, { sinEvento: resumir });
+                codigosInsertados.push(String(prod.codigo).toUpperCase());
                 insertados++;
             } else {
                 prod.id = existente;
@@ -258,6 +268,11 @@ router.post('/actualizar-varios', async (req:Request, res:Response) => {
             } catch (err) { //Si se encuentran errores grabamos
                 errores.push(`Error en fila ${i + 1}: ${err}`);
             }
+        }
+
+        if (resumir && (insertados > 0 || actualizados > 0)) {
+            await ProductosRepo.RegistrarResumenImportacion(
+                { insertados, actualizados, accion: accionActualizar, codigosInsertados }, auditoria);
         }
 
         return res.json({
@@ -404,7 +419,7 @@ router.put('/actualizar-imagen', async (req:Request, res:Response) => {
 
 router.delete('/eliminar/:id', async (req:Request, res:Response) => {
     try{ 
-        res.json(await ProductosRepo.Eliminar(req.params.id));
+        res.json(await ProductosRepo.Eliminar(req.params.id, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.
@@ -417,6 +432,22 @@ router.delete('/eliminar/:id', async (req:Request, res:Response) => {
 //#endregion
 
 //#region ACTUALIZAR PRECIOS
+// Cambio masivo (handoff_fase3_5_de §3.2): todos los productos en una transacción y un solo evento.
+router.put('/actualizar-precios-lote', async (req:Request, res:Response, next:NextFunction) => {
+    try{
+        res.json(await ProductosRepo.ActualizarPreciosLote(req.body, auditoriaDesdeRequest(req)));
+
+    } catch(error:any){
+        if (error instanceof AppError) return next(error);
+        // Un producto que no existe (FK, error 1452) deshace todo el lote con un 409 claro.
+        if (responderErrorFk(error, res)) return;
+        let msg = "No se pudo actualizar el precio de los productos.";
+        logger.error(msg + " " + error.message);
+        res.status(500).send(msg);
+    }
+});
+
+// Un producto por llamada: lo siguen usando las terminales con el front anterior al lote (atómico, sin evento).
 router.put('/actualizar-precio', async (req:Request, res:Response) => {
     try{ 
         if(req.body.tipoPrecio == "%")

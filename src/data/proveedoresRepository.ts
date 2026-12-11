@@ -7,6 +7,10 @@ import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
 import { Auditoria } from '../models/Evento';
 import { SIN_AUDITORIA } from '../utils/auditoria';
+import { diffCampos } from '../utils/diffEvento';
+
+// Campos del proveedor que entran a la auditoría (handoff 3.5-DE §3.4). Teléfono, email y dirección no.
+const CAMPOS_AUDITADOS = ['nombre', 'razonSocial', 'cuit'];
 
 // Espejo de clientesRepository.ts, simplificado a propósito (documentos/plan_proveedores.md §4.1,
 // handoff_proveedores_fase0_1.md PR3):
@@ -126,7 +130,7 @@ class ProveedoresRepository{
     // transacción: si el movimiento fallara, no puede quedar un proveedor sin su ledger acorde.
     // Sin deudaInicial (o = 0) el proveedor arranca sin movimientos y con saldo 0 — no se agrega
     // fila alguna al ledger para no ensuciarlo con aperturas en cero (documentos/plan_proveedores.md §4.1).
-    async Agregar(data:any): Promise<string>{
+    async Agregar(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
 
         try {
@@ -144,6 +148,15 @@ class ProveedoresRepository{
 
             const [resultado] = await connection.query<ResultSetHeader>(consulta, parametros);
             const idProveedor = resultado.insertId;
+
+            await EventosRepo.Registrar(connection, {
+                accion: 'PROVEEDOR_CREAR',
+                entidad: 'proveedores',
+                entidadId: idProveedor,
+                datosDespues: { nombre: parametros[0], razonSocial: parametros[1], cuit: parametros[2] },
+                descripcion: `Alta del proveedor ${parametros[0]}`,
+                auditoria,
+            });
 
             const deudaInicial = Number(data.deudaInicial ?? 0);
             if (deudaInicial > 0) {
@@ -168,10 +181,14 @@ class ProveedoresRepository{
         }
     }
 
-    async Modificar(data:any): Promise<string>{
+    async Modificar(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
 
         try {
+            await connection.beginTransaction();
+            const [antesRows] = await connection.query<any[]>(
+                'SELECT id, nombre, razonSocial, cuit FROM proveedores WHERE id = ? FOR UPDATE', [data.id]);
+
             const consulta = `UPDATE proveedores
                 SET nombre = ?, razonSocial = ?, cuit = ?, telefono = ?, email = ?, direccion = ?
                 WHERE id = ? `;
@@ -187,10 +204,26 @@ class ProveedoresRepository{
             ];
             await connection.query(consulta, parametros);
 
+            if (antesRows[0]) {
+                const diff = diffCampos(antesRows[0], { nombre: parametros[0], razonSocial: parametros[1], cuit: parametros[2] }, CAMPOS_AUDITADOS);
+                if (diff) {
+                    await EventosRepo.Registrar(connection, {
+                        accion: 'PROVEEDOR_MODIFICAR',
+                        entidad: 'proveedores',
+                        entidadId: Number(data.id),
+                        datosAntes: diff.antes,
+                        datosDespues: diff.despues,
+                        descripcion: `Modificación del proveedor ${antesRows[0].nombre}: ${Object.keys(diff.despues).join(', ')}`,
+                        auditoria,
+                    });
+                }
+            }
+            await connection.commit();
 
             return "OK";
 
         } catch (error:any) {
+            await connection.rollback();
             throw error;
         } finally{
             connection.release();

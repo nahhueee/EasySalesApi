@@ -6,6 +6,8 @@ import { Auditoria } from '../models/Evento';
 import { SIN_AUDITORIA } from '../utils/auditoria';
 import { StockRepo } from './stockRepository';
 import { EventosRepo } from './eventosRepository';
+import { AppError } from '../logger/AppError';
+import { CodigoError } from '../logger/CodigosError';
 
 // Fase 3.3: stock en 3 decimales (pesables). Todo cambio de productos.cantidad va por StockRepo.Mover.
 const redondear3 = (n: number): number => Math.round((n + Number.EPSILON) * 1000) / 1000;
@@ -499,7 +501,9 @@ class ProductosRepository{
         }
     }
 
-    async Agregar(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
+    // opciones.sinEvento: lo usa la importación masiva (>UMBRAL_IMPORTACION_RESUMEN), que registra un solo
+    // PRODUCTOS_IMPORTAR al final en vez de un PRODUCTO_CREAR por alta.
+    async Agregar(data:any, auditoria: Auditoria = SIN_AUDITORIA, opciones: { sinEvento?: boolean } = {}): Promise<string>{
         const connection = await db.getConnection();
 
         try {
@@ -563,6 +567,24 @@ class ProductosRepository{
                 await StockRepo.Mover(connection, {
                     idProducto, delta: cantidadInicial, motivo: 'ALTA', auditoria,
                     observacion: data.observacionStock ?? null,
+                });
+            }
+
+            // handoff_fase3_5_de §3.1: el alta del producto (y su stock inicial) queda en la auditoría general.
+            if (!opciones.sinEvento) {
+                const codigo = data.codigo.toUpperCase();
+                const nombre = data.nombre.toUpperCase();
+                await EventosRepo.Registrar(connection, {
+                    accion: 'PRODUCTO_CREAR',
+                    entidad: 'productos',
+                    entidadId: idProducto,
+                    datosDespues: {
+                        codigo, nombre,
+                        precio: precioBase.precio ?? null,
+                        cantidad: Number.isFinite(cantidadInicial) ? cantidadInicial : 0,
+                    },
+                    descripcion: `Alta del producto ${codigo} - ${nombre}`,
+                    auditoria,
                 });
             }
 
@@ -710,18 +732,19 @@ class ProductosRepository{
         }
     }
 
-    async Eliminar(id:string): Promise<string>{
+    async Eliminar(id:string, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
 
         try {
             // VARIOS. Protegido por codigo de negocio (§12.7), no por id — a diferencia de
             // Consumidor Final en clientes, acá no hay un id fijo verificado.
             const [productoRows] = await connection.query<any[]>(
-                "SELECT codigo FROM productos WHERE id = ?", [id]
+                "SELECT codigo, nombre FROM productos WHERE id = ?", [id]
             );
             if (productoRows[0]?.codigo === '*') {
                 return "PROTEGIDO";
             }
+            const productoAntes = { codigo: productoRows[0]?.codigo ?? null, nombre: productoRows[0]?.nombre ?? null };
 
             // Borrado físico solo si el producto no aparece en ninguna tabla que lo
             // referencia. Si aparece en al menos una → baja lógica (preserva trazabilidad).
@@ -749,7 +772,18 @@ class ProductosRepository{
             );
 
             if (refs[0].tieneReferencias) {
+                // handoff_fase3_5_de §3.1: la baja lógica y su evento van en la misma transacción.
+                await connection.beginTransaction();
                 await connection.query("UPDATE productos SET fechaBaja = NOW() WHERE id = ?", [id]);
+                await EventosRepo.Registrar(connection, {
+                    accion: 'PRODUCTO_BAJA',
+                    entidad: 'productos',
+                    entidadId: Number(id),
+                    datosAntes: productoAntes,
+                    descripcion: `Baja del producto ${productoAntes.codigo} - ${productoAntes.nombre}`,
+                    auditoria,
+                });
+                await connection.commit();
                 return "BAJA";
             }
 
@@ -767,6 +801,17 @@ class ProductosRepository{
             // Fase 3.3: acá solo pueden quedar ALTA / SALDO_INICIAL (el resto cuenta como referencia arriba).
             await connection.query("DELETE FROM productos_movimientos WHERE idProducto = ?", [id]);
             await connection.query("DELETE FROM productos WHERE id = ?", [id]);
+
+            if (productoRows[0]) {
+                await EventosRepo.Registrar(connection, {
+                    accion: 'PRODUCTO_ELIMINAR',
+                    entidad: 'productos',
+                    entidadId: Number(id),
+                    datosAntes: productoAntes,
+                    descripcion: `Se eliminó el producto ${productoAntes.codigo} - ${productoAntes.nombre}`,
+                    auditoria,
+                });
+            }
 
             //Mandamos la transaccion
             await connection.commit();
@@ -981,100 +1026,153 @@ class ProductosRepository{
     //#endregion
 
     //#region ACTUALIZAR PRECIOS
+    // Un producto por llamada (lo usaban las terminales con el front anterior al lote). handoff_fase3_5_de §3.2:
+    // ahora es atómico (precio + espejo + historial en una transacción), pero NO registra evento: el cambio masivo
+    // auditado es ActualizarPreciosLote.
     async ActualizarPrecioPorcentaje(data:any): Promise<string>{
+        return this.ActualizarUnPrecio('%', data);
+    }
+
+    async ActualizarPrecioFijo(data:any): Promise<string>{
+        return this.ActualizarUnPrecio('$', data);
+    }
+
+    private async ActualizarUnPrecio(tipo:'%'|'$', data:any): Promise<string>{
         const connection = await db.getConnection();
 
         try {
-            const idLista = data.idLista ?? await GetIdListaDefault(connection);
-
-            // Upsert en productos_precios
-            await UpsertUnPrecio(connection, {
-                idProducto: data.id,
-                idLista,
-                tipoPrecio: '%',
-                costo:      data.costo,
-                precio:     data.precio,
-                redondeo:   data.redondeo,
-                porcentaje: data.porcentaje,
-                sumarIva:   data.sumarIva,
-            });
-
-            // Espejo a productos si es la lista default
-            const esDefault = await EsListaDefault(connection, idLista);
-            if (esDefault) {
-                await connection.query(
-                    `UPDATE productos SET costo=?, precio=?, redondeo=?, porcentaje=?, tipoPrecio='%', sumarIva=? WHERE id=?`,
-                    [data.costo, data.precio, data.redondeo, data.porcentaje, data.sumarIva ? 1 : 0, data.id]
-                );
-            }
-
-            // Historial de precios (append-only, captura server-side)
-            await InsertarHistorialPrecios(connection, data.id, [{
-                idLista,
-                tipoPrecio: '%',
-                costo:      data.costo      ?? 0,
-                precio:     data.precio     ?? 0,
-                porcentaje: data.porcentaje ?? null,
-                redondeo:   data.redondeo   ?? 0,
-                sumarIva:   data.sumarIva   ?? false,
-            }], Number(data.idUsuario) || 0, 'CAMBIO_MASIVO');
-
+            await connection.beginTransaction();
+            await AplicarPrecioProducto(connection, tipo, data, data.idLista ?? await GetIdListaDefault(connection));
+            await connection.commit();
             return "OK";
 
         } catch (error:any) {
+            await connection.rollback();
             throw error;
         } finally{
             connection.release();
         }
     }
 
-    async ActualizarPrecioFijo(data:any): Promise<string>{
+    // Cambio masivo de precios (handoff_fase3_5_de §3.2 y §7.1). El front calcula los precios nuevos y los manda
+    // todos juntos: una transacción para el lote entero (si falla uno no cambia ninguno) y UN solo evento. El detalle
+    // por producto queda en producto_precio_historial (origen CAMBIO_MASIVO), no se duplica en el evento.
+    async ActualizarPreciosLote(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
+        const productos = data?.productos;
+        if (!Array.isArray(productos) || productos.length === 0) {
+            throw new AppError(CodigoError.VALIDACION, "No hay productos para actualizar.", 400, { modulo: 'productosRepository.ActualizarPreciosLote' });
+        }
+        const tipo = data.tipoPrecio;
+        if (tipo !== '%' && tipo !== '$') {
+            throw new AppError(CodigoError.VALIDACION, "El tipo de precio tiene que ser '%' o '$'.", 400, { modulo: 'productosRepository.ActualizarPreciosLote' });
+        }
+
         const connection = await db.getConnection();
-
         try {
+            await connection.beginTransaction();
+
             const idLista = data.idLista ?? await GetIdListaDefault(connection);
-
-            // Upsert en productos_precios
-            await UpsertUnPrecio(connection, {
-                idProducto: data.id,
-                idLista,
-                tipoPrecio: '$',
-                costo:      data.costo,
-                precio:     data.precio,
-                redondeo:   0,
-                porcentaje: null,
-                sumarIva:   data.sumarIva,
-            });
-
-            // Espejo a productos si es la lista default
-            const esDefault = await EsListaDefault(connection, idLista);
-            if (esDefault) {
-                await connection.query(
-                    `UPDATE productos SET costo=?, precio=?, tipoPrecio='$', sumarIva=? WHERE id=?`,
-                    [data.costo, data.precio, data.sumarIva ? 1 : 0, data.id]
-                );
+            const idUsuario = Number(auditoria.usuarioId) || Number(data.idUsuario) || 0;
+            for (const p of productos) {
+                await AplicarPrecioProducto(connection, tipo, { ...p, idUsuario }, idLista);
             }
 
-            // Historial de precios (append-only, captura server-side)
-            await InsertarHistorialPrecios(connection, data.id, [{
-                idLista,
-                tipoPrecio: '$',
-                costo:      data.costo    ?? 0,
-                precio:     data.precio   ?? 0,
-                porcentaje: null,
-                redondeo:   0,
-                sumarIva:   data.sumarIva ?? false,
-            }], Number(data.idUsuario) || 0, 'CAMBIO_MASIVO');
+            const filtro = data.filtro && typeof data.filtro === 'object' ? data.filtro : null;
+            const detalleFiltro = filtro?.descripcion ? ` (${String(filtro.descripcion).slice(0, 80)})` : '';
+            await EventosRepo.Registrar(connection, {
+                accion: 'PRECIOS_ACTUALIZAR_MASIVO',
+                entidad: 'productos',
+                entidadId: null,
+                datosDespues: { tipoPrecio: tipo, valor: data.valor ?? null, idLista, filtro, cantidadProductos: productos.length },
+                descripcion: `Precios de ${productos.length} producto(s) actualizados (${tipo === '%' ? 'por porcentaje' : 'valor fijo'})${detalleFiltro}`,
+                auditoria,
+            });
 
+            await connection.commit();
             return "OK";
 
         } catch (error:any) {
+            await connection.rollback();
+            throw error;
+        } finally{
+            connection.release();
+        }
+    }
+
+    // Resumen de una importación grande (más de UMBRAL_IMPORTACION_RESUMEN productos en el lote): un solo evento
+    // con la cantidad y el rango de ids en vez de un PRODUCTO_CREAR por alta (handoff_fase3_5_de §3.1 y §7.3).
+    async RegistrarResumenImportacion(resumen: { insertados:number, actualizados:number, accion:string, codigosInsertados:string[] }, auditoria: Auditoria = SIN_AUDITORIA): Promise<void>{
+        const connection = await db.getConnection();
+        try {
+            await connection.beginTransaction();
+
+            let rangoIds: { desde:number, hasta:number } | null = null;
+            if (resumen.codigosInsertados.length > 0) {
+                const [rango] = await connection.query<any[]>(
+                    "SELECT MIN(id) AS desde, MAX(id) AS hasta FROM productos WHERE codigo IN (?)", [resumen.codigosInsertados]);
+                if (rango[0]?.desde != null) rangoIds = { desde: Number(rango[0].desde), hasta: Number(rango[0].hasta) };
+            }
+
+            await EventosRepo.Registrar(connection, {
+                accion: 'PRODUCTOS_IMPORTAR',
+                entidad: 'productos',
+                entidadId: null,
+                datosDespues: { insertados: resumen.insertados, actualizados: resumen.actualizados, accion: resumen.accion ?? null, rangoIds },
+                descripcion: `Importación desde Excel: ${resumen.insertados} producto(s) nuevo(s), ${resumen.actualizados} actualizado(s)`,
+                auditoria,
+            });
+
+            await connection.commit();
+        } catch (error:any) {
+            await connection.rollback();
             throw error;
         } finally{
             connection.release();
         }
     }
     //#endregion
+}
+
+// Aplica el precio nuevo de UN producto en la conexión recibida (upsert en productos_precios, espejo a productos si es
+// la lista default e historial). No abre ni cierra transacción: la maneja el que llama (por producto o por lote).
+async function AplicarPrecioProducto(connection:any, tipo:'%'|'$', data:any, idLista:number): Promise<void> {
+    const esPorcentaje = tipo === '%';
+
+    await UpsertUnPrecio(connection, {
+        idProducto: data.id,
+        idLista,
+        tipoPrecio: tipo,
+        costo:      data.costo,
+        precio:     data.precio,
+        redondeo:   esPorcentaje ? data.redondeo : 0,
+        porcentaje: esPorcentaje ? data.porcentaje : null,
+        sumarIva:   data.sumarIva,
+    });
+
+    if (await EsListaDefault(connection, idLista)) {
+        if (esPorcentaje) {
+            await connection.query(
+                `UPDATE productos SET costo=?, precio=?, redondeo=?, porcentaje=?, tipoPrecio='%', sumarIva=? WHERE id=?`,
+                [data.costo, data.precio, data.redondeo, data.porcentaje, data.sumarIva ? 1 : 0, data.id]
+            );
+        } else {
+            await connection.query(
+                `UPDATE productos SET costo=?, precio=?, tipoPrecio='$', sumarIva=? WHERE id=?`,
+                [data.costo, data.precio, data.sumarIva ? 1 : 0, data.id]
+            );
+        }
+    }
+
+    // Historial de precios (append-only, captura server-side)
+    await InsertarHistorialPrecios(connection, data.id, [{
+        idLista,
+        tipoPrecio: tipo,
+        costo:      data.costo      ?? 0,
+        precio:     data.precio     ?? 0,
+        porcentaje: esPorcentaje ? (data.porcentaje ?? null) : null,
+        redondeo:   esPorcentaje ? (data.redondeo ?? 0) : 0,
+        sumarIva:   data.sumarIva   ?? false,
+    }], Number(data.idUsuario) || 0, 'CAMBIO_MASIVO');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

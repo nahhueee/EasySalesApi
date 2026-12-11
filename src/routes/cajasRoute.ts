@@ -1,6 +1,7 @@
 import {CajasRepo} from '../data/cajasRepository';
 import {Router, Request, Response} from 'express';
 import logger from '../logger/loggerGeneral';
+import { logger as loggerRemoto } from '../logger/logger';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
 import { datosAuditoria } from '../utils/auditoria';
@@ -102,9 +103,20 @@ router.put('/:id/reabrir', async (req:Request, res:Response, next) => {
 });
 
 // TRANSITORIO: lo usa el front viejo hasta que salga la 3.4-B. Cierra sin arqueo / reabre con motivo fijo.
+// 3.5-E: además queda marcada como RUTA_DEPRECADA para saber cuándo dejó de usarse. BORRAR (ruta + FinalizarCompat +
+// MOTIVO_VERSION_ANTERIOR) cuando AdminServer no reporte RUTA_DEPRECADA en 30 días (handoff_fase3_5_de §4 #2).
 router.put('/finalizar', async (req:Request, res:Response, next) => {
     try{
         const { usuarioId, puestoId } = datosAuditoria(req);
+        // logger.error con code (no warn): es lo único que el transporte manda a AdminServer, y RUTA_DEPRECADA es MEDIA.
+        loggerRemoto.error({
+            code: CodigoError.RUTA_DEPRECADA,
+            message: 'Se usó la ruta deprecada PUT /cajas/finalizar (front anterior a la 3.4-B).',
+            modulo: 'cajasRoute.finalizar',
+            route: '/cajas/finalizar',
+            method: 'PUT',
+            ip: req.ip, usuarioId, puestoId,
+        });
         res.json(await CierreCajaServ.FinalizarCompat(req.body, usuarioId, puestoId));
 
     } catch(error:any){

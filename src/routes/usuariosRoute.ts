@@ -82,7 +82,7 @@ router.put('/guardar-sesion', async (req:Request, res:Response) => {
 
 router.post('/agregar', async (req:Request, res:Response) => {
     try{ 
-        res.json(await UsuariosRepo.Agregar(req.body));
+        res.json(await UsuariosRepo.Agregar(req.body, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         let msg = "Error al intentar agregar el usuario.";
@@ -93,7 +93,7 @@ router.post('/agregar', async (req:Request, res:Response) => {
 
 router.put('/modificar', async (req:Request, res:Response) => {
     try{ 
-        res.json(await UsuariosRepo.Modificar(req.body));
+        res.json(await UsuariosRepo.Modificar(req.body, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         let msg = "Error al intentar modificar el usuario.";

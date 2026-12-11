@@ -3,6 +3,7 @@ import { responderErrorFk } from '../utils/errorFk';
 import {PadronServ} from '../services/padronService';
 import {Router, Request, Response} from 'express';
 import logger from '../logger/loggerGeneral';
+import { auditoriaDesdeRequest } from '../utils/auditoria';
 const router : Router  = Router();
 
 //#region OBTENER
@@ -43,7 +44,7 @@ router.get('/selector', async (req:Request, res:Response) => {
 //#region ABM
 router.post('/agregar', async (req:Request, res:Response) => {
     try{ 
-        res.json(await ClientesRepo.Agregar(req.body));
+        res.json(await ClientesRepo.Agregar(req.body, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         let msg = "Error al intentar agregar el cliente.";
@@ -54,7 +55,7 @@ router.post('/agregar', async (req:Request, res:Response) => {
 
 router.put('/modificar', async (req:Request, res:Response) => {
     try{ 
-        res.json(await ClientesRepo.Modificar(req.body));
+        res.json(await ClientesRepo.Modificar(req.body, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         let msg = "Error al intentar modificar el cliente.";
@@ -65,7 +66,7 @@ router.put('/modificar', async (req:Request, res:Response) => {
 
 router.delete('/eliminar/:id', async (req:Request, res:Response) => {
     try{ 
-        res.json(await ClientesRepo.Eliminar(req.params.id));
+        res.json(await ClientesRepo.Eliminar(req.params.id, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         // Fase 3.5-C: borrar algo que está en uso (FK, error 1451) es un 409 con mensaje claro, no un 500.

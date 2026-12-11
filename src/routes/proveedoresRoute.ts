@@ -78,7 +78,7 @@ router.get('/disponible-fondo/:idCaja', async (req:Request, res:Response) => {
 //#region ABM
 router.post('/agregar', async (req:Request, res:Response) => {
     try{
-        res.json(await ProveedoresRepo.Agregar(req.body));
+        res.json(await ProveedoresRepo.Agregar(req.body, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         let msg = "Error al intentar agregar el proveedor.";
@@ -89,7 +89,7 @@ router.post('/agregar', async (req:Request, res:Response) => {
 
 router.put('/modificar', async (req:Request, res:Response) => {
     try{
-        res.json(await ProveedoresRepo.Modificar(req.body));
+        res.json(await ProveedoresRepo.Modificar(req.body, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         let msg = "Error al intentar modificar el proveedor.";

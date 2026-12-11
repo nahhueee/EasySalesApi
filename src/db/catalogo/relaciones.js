@@ -111,9 +111,8 @@ const conFk = [
   { hija: 'productos_movimientos', columna: 'idProducto', padre: 'productos', columnaPadre: 'id', nota: 'FK declarada en su migration (movimientos de stock, Fase 3.3)' },
 ];
 
-const auditoria = [
-  { hija: 'usuarios_movimientos', columna: 'idUsuario', padre: 'usuarios', columnaPadre: 'id', nota: 'sin FK por diseño, architecture.md §12.3.1 — solo contar huérfanos' },
-];
+// Vacía desde la 3.5-E: la única tabla de esta lista (usuarios_movimientos) se eliminó, la auditoría vive en `eventos`.
+const auditoria = [];
 
 const polimorficas = [
   { hija: 'cuenta_corriente_movimientos', columna: 'idReferencia', nota: 'apunta a distintas tablas según otro campo — solo listar, sin FK posible' },

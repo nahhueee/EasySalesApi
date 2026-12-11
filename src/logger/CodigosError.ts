@@ -147,6 +147,13 @@ export enum CodigoError {
   PROVEEDOR_CON_PRODUCTOS = 'PROVEEDOR_CON_PRODUCTOS',
 
   /**
+   * Se llamó a una ruta que está en desuso pero todavía no se borra (handoff 3.5-DE §4 #2). Sirve para saber
+   * cuándo dejó de usarse: AdminServer la agrupa por huella y cuenta las ocurrencias.
+   * Severidad: MEDIA — única forma de que llegue a AdminServer (el transporte solo manda MEDIA o más).
+   */
+  RUTA_DEPRECADA = 'RUTA_DEPRECADA',
+
+  /**
    * Se intentó guardar algo que apunta a un registro que no existe (error 1452 de MySQL, FK). Fase 3.5-C.
    * Antes de las FKs esto pasaba en silencio y dejaba un huérfano.
    * Severidad: BAJA — normalmente es un dato desactualizado en pantalla (otro puesto lo borró).
@@ -275,6 +282,7 @@ export const SEVERIDAD: Record<CodigoError, Severidad> = {
   [CodigoError.REGISTRO_EN_USO]:           'BAJA',
   [CodigoError.PROVEEDOR_CON_SALDO]:       'BAJA',
   [CodigoError.PROVEEDOR_CON_PRODUCTOS]:   'BAJA',
+  [CodigoError.RUTA_DEPRECADA]:            'MEDIA',
   [CodigoError.REFERENCIA_INEXISTENTE]:    'BAJA',
   [CodigoError.CAJA_DESVIO_VENTAS]:        'MEDIA',
   [CodigoError.INTERNAL_ERROR]:            'ALTA',

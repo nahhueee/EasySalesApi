@@ -30,3 +30,5 @@ vacía y archiva en CHANGELOG.md es el script de release (build-changelog.js).
 -->
 - [mejora] mejoras internas de integridad de datos: todas las tablas InnoDB, FKs sobre las relaciones legacy, productos sin categoria valida pasan a "Sin categoria" (NULL)
 - [mejora] baja de proveedor: se bloquea si tiene saldo o productos activos y queda auditada (PROVEEDOR_BAJA)
+- [mejora] auditoría de altas, modificaciones y bajas de productos, clientes, proveedores y usuarios; cambio masivo de precios en una sola transacción con un evento; cambios de configuración auditados
+- [mejora] limpieza: se eliminó PUT /movimientos/eliminar y la tabla usuarios_movimientos

@@ -10,7 +10,7 @@ import config from '../conf/app.config';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
 import { ParametrosComercio } from '../services/parametrosComercioService';
-import { datosAuditoria } from '../utils/auditoria';
+import { datosAuditoria, auditoriaDesdeRequest } from '../utils/auditoria';
 import { TienePermisoBackend } from '../utils/permisos';
 
 // ─── Fase 3.4-P: configuración del comercio (Preferencias), igual para todas las PCs ─────────────
@@ -67,11 +67,12 @@ router.get('/obtener/:clave', async (req:Request, res:Response) => {
     }
 });
 
-router.put('/actualizar', async (req:Request, res:Response) => {
+router.put('/actualizar', async (req:Request, res:Response, next) => {
     try{ 
-        res.json(await ParametrosRepo.ActualizarParametro(req.body));
+        res.json(await ParametrosRepo.ActualizarParametro(req.body, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
+        if (error instanceof AppError) return next(error);
         let msg = "Error al intentar guardar un parametro.";
         logger.error(msg + " " + error.message);
         res.status(500).send(msg);
@@ -102,7 +103,7 @@ router.get('/obtener-impresion', async (req:Request, res:Response) => {
 
 router.post('/actualizar-facturacion', async (req:Request, res:Response) => {
     try{ 
-        res.json(await ParametrosRepo.ActualizarFacturacion(req.body));
+        res.json(await ParametrosRepo.ActualizarFacturacion(req.body, auditoriaDesdeRequest(req)));
 
     } catch(error:any){
         let msg = "Error al intentar guardar parametros de facturación.";

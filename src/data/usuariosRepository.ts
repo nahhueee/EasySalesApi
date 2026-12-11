@@ -6,6 +6,7 @@ import { CodigoError } from '../logger/CodigosError';
 import { EventosRepo } from './eventosRepository';
 import { Auditoria } from '../models/Evento';
 import { SIN_AUDITORIA } from '../utils/auditoria';
+import { diffCampos } from '../utils/diffEvento';
 
 const BCRYPT_COST = 10;
 
@@ -135,7 +136,7 @@ class UsuariosRepository{
     //#endregion
 
     //#region ABM
-    async Agregar(data:any): Promise<string>{
+    async Agregar(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
         
         try {
@@ -151,19 +152,32 @@ class UsuariosRepository{
             const consulta = "INSERT INTO usuarios(nombre, email, pass, idCargo) VALUES (?, ?, ?, ?)";
             const parametros = [data.nombre.toUpperCase(), data.email, passGuardar, data.cargo.id];
 
-            await connection.query(consulta, parametros);
+            await connection.beginTransaction();
+            const [resultado] = await connection.query<any>(consulta, parametros);
+            const [cargoRows] = await connection.query<any[]>('SELECT nombre FROM cargos WHERE id = ?', [data.cargo.id]);
 
+            // Nunca el hash ni la clave: solo usuario, nombre y cargo (handoff 3.5-DE §3.5).
+            await EventosRepo.Registrar(connection, {
+                accion: 'USUARIO_CREAR',
+                entidad: 'usuarios',
+                entidadId: resultado.insertId,
+                datosDespues: { nombre: parametros[0], email: data.email ?? null, cargo: cargoRows[0]?.nombre ?? null },
+                descripcion: `Alta del usuario ${parametros[0]} (${cargoRows[0]?.nombre ?? 'sin cargo'})`,
+                auditoria,
+            });
+            await connection.commit();
 
             return "OK";
 
         } catch (error:any) {
+            await connection.rollback();
             throw error;
         } finally{
             connection.release();
         }
     }
 
-    async Modificar(data:any): Promise<string>{
+    async Modificar(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
         try {
             //Un usuario dado de baja no se edita (tampoco se reactiva, ver 3.2-C)
@@ -193,12 +207,37 @@ class UsuariosRepository{
                 ? [data.nombre.toUpperCase(), data.email, await bcrypt.hash(data.pass, BCRYPT_COST), data.cargo.id, data.id]
                 : [data.nombre.toUpperCase(), data.email, data.cargo.id, data.id];
 
+            await connection.beginTransaction();
+            const [antesRows] = await connection.query<any[]>(
+                `SELECT u.nombre, u.email, c.nombre AS cargo FROM usuarios u
+                 LEFT JOIN cargos c ON c.id = u.idCargo WHERE u.id = ? FOR UPDATE`, [data.id]);
+            const [cargoRows] = await connection.query<any[]>('SELECT nombre FROM cargos WHERE id = ?', [data.cargo.id]);
+
             await connection.query(consulta, parametros);
 
+            const diff = diffCampos(antesRows[0] ?? {},
+                { nombre: parametros[0], email: data.email ?? null, cargo: cargoRows[0]?.nombre ?? null },
+                ['nombre', 'email', 'cargo']);
+            if (diff || cambiarPass) {
+                const antesEv = diff?.antes ?? {};
+                const despuesEv: Record<string, any> = { ...(diff?.despues ?? {}) };
+                if (cambiarPass) despuesEv.claveCambiada = true;   // el hash y la clave nunca se registran
+                await EventosRepo.Registrar(connection, {
+                    accion: 'USUARIO_MODIFICAR',
+                    entidad: 'usuarios',
+                    entidadId: Number(data.id),
+                    datosAntes: antesEv,
+                    datosDespues: despuesEv,
+                    descripcion: `Modificación del usuario ${antesRows[0]?.nombre ?? data.id}: ${Object.keys(despuesEv).join(', ')}`,
+                    auditoria,
+                });
+            }
+            await connection.commit();
 
             return "OK";
 
         } catch (error:any) {
+            await connection.rollback();
             throw error;
         } finally{
             connection.release();

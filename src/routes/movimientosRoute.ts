@@ -29,19 +29,8 @@ router.post('/agregar', async (req:Request, res:Response) => {
     }
 });
 
-router.put('/eliminar', async (req:Request, res:Response) => {
-    try{ 
-        res.json(await MovimientosRepo.Eliminar(req.body, undefined, auditoriaDesdeRequest(req)));
-
-    } catch(error:any){
-        let msg = "Error al intentar eliminar el movimiento.";
-        logger.error(msg + " " + error.message);
-        res.status(500).send(msg);
-    }
-});
-
-// Reemplaza a /eliminar como accion expuesta desde el front (main-movimientos.component.ts):
-// no borra, compensa con el inverso. Ver MovimientosRepo.Anular.
+// Único camino para deshacer un movimiento desde el front (main-movimientos.component.ts): no borra, compensa con
+// el inverso. Ver MovimientosRepo.Anular. (PUT /eliminar se borró en la 3.5-E: handoff_fase3_5_de §4 #1.)
 router.put('/anular', async (req:Request, res:Response) => {
     try{ 
         res.json(await MovimientosRepo.Anular(req.body, undefined, auditoriaDesdeRequest(req)));

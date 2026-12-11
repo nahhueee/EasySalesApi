@@ -1,6 +1,22 @@
 import db from '../db';
 import { Parametro } from '../models/Parametro';
 import { esNombreLogoValido } from '../services/logoService';
+import { AppError } from '../logger/AppError';
+import { CodigoError } from '../logger/CodigosError';
+import { Auditoria } from '../models/Evento';
+import { SIN_AUDITORIA } from '../utils/auditoria';
+import { EventosRepo } from './eventosRepository';
+import { diffCampos } from '../utils/diffEvento';
+
+// Claves que la App escribe por PUT /parametros/actualizar (handoff 3.5-DE §3.6 y §7). Origen en EasySalesApp:
+//   dni -> identidad.component · proveedores, repuestos, configComercioRevisada -> preferencias.component
+//   habilitaServidor -> servidor.component
+// Cualquier otra clave se rechaza: la configuración del comercio va por /parametros/comercio y el resto no se edita desde afuera.
+export const CLAVES_PARAMETROS_EDITABLES = ['dni', 'proveedores', 'repuestos', 'configComercioRevisada', 'habilitaServidor'];
+
+// Campos de parametros_facturacion que entran al evento. No hay certificado ni clave en este endpoint, y aunque el body
+// los trajera nunca se copian: el evento se arma solo con esta lista.
+const CAMPOS_FACTURACION = ['condicion', 'cuil', 'puntoVta', 'razon', 'direccion'];
 
 // ─── parametros_impresion: columnas editables y cómo normalizar cada valor ───────────────────
 const texto = (max: number) => (v: any) => String(v ?? '').trim().slice(0, max);
@@ -87,25 +103,45 @@ class ParametrosRepository{
     }
   }
 
-  async ActualizarParametro(data:any): Promise<string>{
+  async ActualizarParametro(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
+    if (!CLAVES_PARAMETROS_EDITABLES.includes(String(data?.clave))) {
+        throw new AppError(CodigoError.VALIDACION, 'El parámetro indicado no se puede modificar.', 400,
+            { modulo: 'parametrosRepository.ActualizarParametro', clave: data?.clave });
+    }
     const connection = await db.getConnection();
     try {
-        const consulta = `UPDATE parametros SET valor = ? WHERE clave = ?`;
-        const parametros = [data.valor, data.clave];
-        
-        await connection.query(consulta, parametros);
+        await connection.beginTransaction();
+        const [antes] = await connection.query<any[]>('SELECT valor FROM parametros WHERE clave = ? FOR UPDATE', [data.clave]);
+
+        await connection.query(`UPDATE parametros SET valor = ? WHERE clave = ?`, [data.valor, data.clave]);
+
+        if (antes[0] && String(antes[0].valor ?? '') !== String(data.valor ?? '')) {
+            await EventosRepo.Registrar(connection, {
+                accion: 'PARAMETRO_ACTUALIZAR',
+                entidad: 'parametros',
+                datosAntes: { clave: data.clave, valor: antes[0].valor },
+                datosDespues: { clave: data.clave, valor: data.valor },
+                descripcion: `Parámetro ${data.clave}: "${String(antes[0].valor ?? '').slice(0, 60)}" → "${String(data.valor ?? '').slice(0, 60)}"`,
+                auditoria,
+            });
+        }
+        await connection.commit();
         return "OK";
 
     } catch (error:any) {
+        await connection.rollback();
         throw error;
     } finally{
         connection.release();
     }
   }
 
-  async ActualizarFacturacion(data:any): Promise<string>{
+  async ActualizarFacturacion(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
     const connection = await db.getConnection();
     try {
+        await connection.beginTransaction();
+        const [antesRows] = await connection.query<any[]>('SELECT condicion, cuil, puntoVta, razon, direccion FROM parametros_facturacion LIMIT 1 FOR UPDATE');
+
         const consulta = `UPDATE parametros_facturacion 
                           SET 
                           condicion = ?, 
@@ -117,9 +153,27 @@ class ParametrosRepository{
         const parametros = [data.condicion, data.cuil, data.puntoVta, data.razon, data.direccion];
         
         await connection.query(consulta, parametros);
+
+        if (antesRows[0]) {
+            // cuil y puntoVta salen de la base como texto (BIGINT) y del front como número: se normalizan para comparar y registrar.
+            const norm = (o: any) => ({ ...o, cuil: o.cuil == null ? null : Number(o.cuil), puntoVta: o.puntoVta == null ? null : Number(o.puntoVta) });
+            const diff = diffCampos(norm(antesRows[0]), norm(data), CAMPOS_FACTURACION);
+            if (diff) {
+                await EventosRepo.Registrar(connection, {
+                    accion: 'FACTURACION_CONFIG_ACTUALIZAR',
+                    entidad: 'parametros',
+                    datosAntes: diff.antes,
+                    datosDespues: diff.despues,
+                    descripcion: `Configuración de facturación modificada: ${Object.keys(diff.despues).join(', ')}`,
+                    auditoria,
+                });
+            }
+        }
+        await connection.commit();
         return "OK";
 
     } catch (error:any) {
+        await connection.rollback();
         throw error;
     } finally{
         connection.release();

@@ -1,6 +1,14 @@
 import db from '../db';
 import { Cliente } from '../models/Cliente';
 import { ValidarConsistenciaFiscal } from '../utils/datosFiscales';
+import { Auditoria } from '../models/Evento';
+import { SIN_AUDITORIA } from '../utils/auditoria';
+import { EventosRepo } from './eventosRepository';
+import { diffCampos } from '../utils/diffEvento';
+
+// Campos del cliente que entran a la auditoría (handoff 3.5-DE §3.3). Teléfono y dirección no.
+const CAMPOS_AUDITADOS = ['nombre', 'tipoDocumento', 'nroDocumento', 'condicionIva', 'razonSocial', 'idLista'];
+const SELECT_AUDITADOS = 'SELECT id, nombre, tipoDocumento, nroDocumento, condicionIva, razonSocial, idLista FROM clientes WHERE id = ?';
 
 class ClientesRepository{
 
@@ -58,7 +66,7 @@ class ClientesRepository{
     //#endregion
 
     //#region ABM
-    async Agregar(data:any): Promise<string>{
+    async Agregar(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
 
         try {
@@ -87,19 +95,32 @@ class ClientesRepository{
                 data.idLista ?? null
             ];
 
-            await connection.query(consulta, parametros);
+            await connection.beginTransaction();
+            const [resultado] = await connection.query<any>(consulta, parametros);
 
+            const nuevo = { nombre: parametros[0], tipoDocumento: parametros[1], nroDocumento: parametros[2],
+                            condicionIva: parametros[3], razonSocial: parametros[4], idLista: parametros[7] };
+            await EventosRepo.Registrar(connection, {
+                accion: 'CLIENTE_CREAR',
+                entidad: 'clientes',
+                entidadId: resultado.insertId,
+                datosDespues: nuevo,
+                descripcion: `Alta del cliente ${parametros[0]}`,
+                auditoria,
+            });
+            await connection.commit();
 
             return "OK";
 
         } catch (error:any) {
+            await connection.rollback();
             throw error;
         } finally{
             connection.release();
         }
     }
 
-    async Modificar(data:any): Promise<string>{
+    async Modificar(data:any, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
 
         try {
@@ -131,19 +152,40 @@ class ClientesRepository{
                 data.idLista ?? null,
                 data.id
             ];
+            await connection.beginTransaction();
+            // FOR UPDATE: el "antes" del evento es el que realmente se pisa.
+            const [antesRows] = await connection.query<any[]>(SELECT_AUDITADOS + ' FOR UPDATE', [data.id]);
             await connection.query(consulta, parametros);
 
+            if (antesRows[0]) {
+                const despues = { nombre: parametros[0], tipoDocumento: parametros[1], nroDocumento: parametros[2],
+                                  condicionIva: parametros[3], razonSocial: parametros[4], idLista: parametros[7] };
+                const diff = diffCampos(antesRows[0], despues, CAMPOS_AUDITADOS);
+                if (diff) {
+                    await EventosRepo.Registrar(connection, {
+                        accion: 'CLIENTE_MODIFICAR',
+                        entidad: 'clientes',
+                        entidadId: Number(data.id),
+                        datosAntes: diff.antes,
+                        datosDespues: diff.despues,
+                        descripcion: `Modificación del cliente ${antesRows[0].nombre}: ${Object.keys(diff.despues).join(', ')}`,
+                        auditoria,
+                    });
+                }
+            }
+            await connection.commit();
 
             return "OK";
 
         } catch (error:any) {
+            await connection.rollback();
             throw error;
         } finally{
             connection.release();
         }
     }
 
-    async Eliminar(id:string): Promise<string>{
+    async Eliminar(id:string, auditoria: Auditoria = SIN_AUDITORIA): Promise<string>{
         const connection = await db.getConnection();
 
         try {
@@ -180,15 +222,30 @@ class ClientesRepository{
                 [id, id, id, id, id]
             );
 
+            const [antesRows] = await connection.query<any[]>(SELECT_AUDITADOS, [id]);
+            const antes = antesRows[0] ?? null;
+
+            await connection.beginTransaction();
             if (refs[0].tieneReferencias) {
                 await connection.query("UPDATE clientes SET fechaBaja = NOW() WHERE id = ?", [id]);
+                if (antes) await EventosRepo.Registrar(connection, {
+                    accion: 'CLIENTE_BAJA', entidad: 'clientes', entidadId: Number(id), datosAntes: antes,
+                    descripcion: `Baja del cliente ${antes.nombre}`, auditoria,
+                });
+                await connection.commit();
                 return "BAJA";
             }
 
             await connection.query("DELETE FROM clientes WHERE id = ?", [id]);
+            if (antes) await EventosRepo.Registrar(connection, {
+                accion: 'CLIENTE_ELIMINAR', entidad: 'clientes', entidadId: Number(id), datosAntes: antes,
+                descripcion: `Se eliminó el cliente ${antes.nombre}`, auditoria,
+            });
+            await connection.commit();
             return "OK";
 
         } catch (error:any) {
+            await connection.rollback();
             throw error;
         } finally{
             connection.release();

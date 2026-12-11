@@ -133,79 +133,10 @@ class MovimientosRepository{
         }
     }
 
-    async Eliminar(data:any, connection?:any, auditoria?: Auditoria): Promise<string>{
-        const conexionExterna = !!connection;
-        const conn = connection ?? await db.getConnection();
-
-        try {
-            if(!conexionExterna) await conn.beginTransaction();
-
-            // Blindaje: un movimiento de caja que vino de un pago a proveedor no se borra desde
-            // el ABM manual (eso desincroniza el ledger de proveedores con la caja). Se verifica
-            // contra la base, no contra lo que mande el front, porque el front puede tener bugs
-            // y la base no puede quedar inconsistente (handoff_proveedores_fase2.md, PR6).
-            const [movRows] = await conn.query(
-                "SELECT idCaja, tipoMovimiento, monto, idProveedorMovimiento, idPedidoPago FROM cajas_movimientos WHERE id = ?", [data.id]
-            ) as [any[], any];
-
-            // Caja inmutable (Fase 3.4-A).
-            const idCajaEliminar = movRows[0]?.idCaja ?? data.idCaja;
-            if (idCajaEliminar != null) {
-                const cajaCerrada = await CajasRepo.IntentarAsegurarAbierta(conn, idCajaEliminar,
-                    `No se puede eliminar: la caja #${idCajaEliminar} de este movimiento está cerrada. Reabrila para hacer cambios.`);
-                if (cajaCerrada) { if(!conexionExterna) await conn.rollback(); return cajaCerrada; }
-            }
-            if (movRows[0]?.idProveedorMovimiento != null) {
-                if(!conexionExterna) await conn.rollback();
-                return "Este movimiento corresponde a un pago a proveedor. Anulalo desde la cuenta del proveedor.";
-            }
-            if (movRows[0]?.idPedidoPago != null) {
-                if(!conexionExterna) await conn.rollback();
-                return "Este movimiento corresponde a una seña de pedido. Anulala desde el pedido.";
-            }
-
-            //Eliminamos el movimiento
-            await conn.query("DELETE FROM cajas_movimientos WHERE id = ?", [data.id]);
-
-            //Actualizamos el monto de la caja
-            if(data.tipoMovimiento.toUpperCase() == "ENTRADA")
-                await conn.query("UPDATE cajas SET entradas = entradas - ? WHERE id = ?", [data.monto, data.idCaja]);
-
-            if(data.tipoMovimiento.toUpperCase() == "SALIDA")
-                await conn.query("UPDATE cajas SET salidas = salidas - ? WHERE id = ?", [data.monto, data.idCaja]);
-
-            // Snapshot "antes": lo persistido si la fila existía; si no, lo que mandó el caller.
-            const previo = movRows[0];
-            await EventosRepo.Registrar(conn, {
-                accion: 'CAJA_MOVIMIENTO_ELIMINAR',
-                entidad: 'cajas_movimientos',
-                entidadId: Number(data.id),
-                datosAntes: {
-                    idCaja: previo?.idCaja ?? data.idCaja,
-                    tipoMovimiento: String(previo?.tipoMovimiento ?? data.tipoMovimiento).toUpperCase(),
-                    monto: Number(previo?.monto ?? data.monto),
-                },
-                descripcion: `Eliminación del movimiento de caja #${data.id}`,
-                auditoria: auditoria ?? SIN_AUDITORIA,
-            });
-
-            if(!conexionExterna) await conn.commit();
-            return "OK";
-
-        } catch (error:any) {
-            //Si ocurre un error volvemos todo para atras
-            if(!conexionExterna) await conn.rollback();
-            if(!conexionExterna && esDeadlock(error)) return MENSAJE_CONCURRENCIA;
-            throw error;
-        } finally{
-            if(!conexionExterna) conn.release();
-        }
-    }
-
-    // Reemplaza a Eliminar como accion expuesta desde el ABM manual (decision de Nahu,
-    // project_anular_movimientos_caja.md): no se borra fisicamente un movimiento, se compensa
-    // con el inverso por el mismo monto, preservando el historial completo para auditoria.
-    // Eliminar() se deja intacto arriba (sin ruta publica) por si hace falta alguna vez a mano.
+    // Deshace un movimiento desde el ABM manual (decision de Nahu, project_anular_movimientos_caja.md): no se borra
+    // fisicamente, se compensa con el inverso por el mismo monto, preservando el historial completo para auditoria.
+    // El Eliminar() fisico se borro en la 3.5-E (handoff_fase3_5_de §4 #1); CAJA_MOVIMIENTO_ELIMINAR sigue en el
+    // catalogo de acciones porque los eventos historicos la usan.
     async Anular(data:any, connection?:any, auditoria?: Auditoria): Promise<string>{
         const conexionExterna = !!connection;
         const conn = connection ?? await db.getConnection();
