@@ -109,3 +109,7 @@ _(sin entradas registradas para esta versión)_
 - auditoría de altas, modificaciones y bajas de productos, clientes, proveedores y usuarios; cambio masivo de precios en una sola transacción con un evento; cambios de configuración auditados
 - limpieza: se eliminó PUT /movimientos/eliminar y la tabla usuarios_movimientos
 
+## 2.9.6 — 2026-12-14
+
+_(sin entradas registradas para esta versión)_
+
