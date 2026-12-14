@@ -101,10 +101,10 @@ class CuentasCorsRepository{
                 FROM cuenta_corriente_movimientos ccm
                 INNER JOIN clientes cli ON cli.id = ccm.idCliente
                 INNER JOIN ventas_entrega ve ON ve.id = ccm.idReferencia
-                LEFT JOIN tipos_pago tp ON tp.id = (
+                LEFT JOIN tipos_pago tp ON tp.id = COALESCE(ve.idTPago, (
                     SELECT vpd.idTPago FROM ventas_pagos_detalle vpd
                     WHERE vpd.idEntrega = ve.id ORDER BY vpd.id ASC LIMIT 1
-                )
+                ))
                 WHERE ccm.tipo = 'entrega' AND (ve.idCaja = ? OR ccm.fecha = ?)
 
                 UNION ALL
@@ -180,13 +180,19 @@ class CuentasCorsRepository{
             // transacción. Antes se leía afuera: dos cobros simultáneos al mismo cliente veían las mismas
             // ventas impagas y las imputaban dos veces. Con el lock, el segundo espera y ve el estado nuevo.
             //Obtenemos el listado de ventas del cliente en estado impagas.
-            await connection.query('SELECT id FROM clientes WHERE id = ? FOR UPDATE', [data.idCliente]);
+            // Cobro a cuenta (handoff_clientes_cobro_a_cuenta.md): Consumidor Final no tiene libreta y el
+            // cliente tiene que existir y estar de alta. Se valida con la fila lockeada.
+            if (Number(data.idCliente) === 1) { await connection.rollback(); return "No se puede registrar un cobro a Consumidor Final."; }
+            const [cliRows] = await connection.query(
+                'SELECT id, fechaBaja FROM clientes WHERE id = ? FOR UPDATE', [data.idCliente]
+            ) as [any[], any];
+            if (!cliRows[0] || cliRows[0].fechaBaja) { await connection.rollback(); return "El cliente no existe o está dado de baja."; }
             const resultados = await ObtenerVentasImpagas(connection, data.idCliente);
 
-            //Insertamos el registro de cabecera
+            //Insertamos el registro de cabecera (idTPago: medio del cobro, incluso si no se imputa a ninguna venta)
             const [cabecera] = await connection.query<ResultSetHeader>(
-                "INSERT INTO ventas_entrega(idCliente, monto, fecha, idCaja) VALUES(?,?,NOW(),?)",
-                [data.idCliente, data.monto, idCajaImputada]
+                "INSERT INTO ventas_entrega(idCliente, monto, fecha, idCaja, idTPago) VALUES(?,?,NOW(),?,?)",
+                [data.idCliente, data.monto, idCajaImputada, data.idTPago ?? null]
             );
             const idEntrega = cabecera.insertId;
 
@@ -250,11 +256,19 @@ class CuentasCorsRepository{
                 }
             }
 
+            // Lo que sobró después de cancelar las ventas impagas queda como saldo a favor (cobro a cuenta).
+            const montoCent = Math.round(Number(data.monto) * 100);
+            const excedente = Math.round(Number(montoRestante) * 100) / 100;
+            const todoACuenta = Math.round(excedente * 100) >= montoCent;
+            const descripcionMov = excedente <= 0
+                ? 'Entrega de dinero'
+                : (todoACuenta ? 'Cobro a cuenta' : `Entrega de dinero - $${excedente} a cuenta`);
+
             //Registramos el movimiento (haber) en la cuenta corriente del cliente
             await CuentaCorrienteRepo.RegistrarMovimiento(connection, {
                 idCliente: data.idCliente,
                 tipo: 'entrega',
-                descripcion: 'Entrega de dinero',
+                descripcion: descripcionMov,
                 haber: data.monto,
                 idReferencia: idEntrega
             });
@@ -266,7 +280,9 @@ class CuentasCorsRepository{
                     idCaja: idCajaImputada,
                     tipoMovimiento: 'ENTRADA',
                     monto: data.monto,
-                    descripcion: `Cobro fiado - cliente ${data.idCliente} - entrega #${idEntrega}`,
+                    descripcion: todoACuenta
+                        ? `Cobro a cuenta - cliente ${data.idCliente} - entrega #${idEntrega}`
+                        : `Cobro fiado - cliente ${data.idCliente} - entrega #${idEntrega}`,
                     idEntrega: idEntrega,
                     origenMov: 'cobro'
                 }, connection, auditoria);
@@ -282,6 +298,7 @@ class CuentasCorsRepository{
                     monto: Number(data.monto),
                     idCaja: idCajaImputada,
                     idTPago: data.idTPago,
+                    excedente,
                 },
                 descripcion: `Cobro al cliente #${data.idCliente} por $${data.monto} (entrega #${idEntrega})`,
                 auditoria,

@@ -55,6 +55,8 @@ const conFk = [
   { hija: 'ventas_pagos_detalle', columna: 'idVenta', padre: 'ventas', columnaPadre: 'id', nota: null },
   // 20260723120000_cobro_fiado_caja.js
   { hija: 'ventas_entrega', columna: 'idCaja', padre: 'cajas', columnaPadre: 'id', nota: null },
+  // 20261214100000_ventas_entrega_idtptago.js
+  { hija: 'ventas_entrega', columna: 'idTPago', padre: 'tipos_pago', columnaPadre: 'id', nota: null },
   { hija: 'ventas_pagos_detalle', columna: 'idCaja', padre: 'cajas', columnaPadre: 'id', nota: null },
   { hija: 'cajas_movimientos', columna: 'idEntrega', padre: 'ventas_entrega', columnaPadre: 'id', nota: 'ON DELETE SET NULL desde 20260724090000' },
   { hija: 'cajas_movimientos', columna: 'idVentaPagoDetalle', padre: 'ventas_pagos_detalle', columnaPadre: 'id', nota: 'ON DELETE SET NULL desde 20260724090000; tipo corregido a UNSIGNED en esa misma migration' },
