@@ -1,7 +1,7 @@
 // Fase 3.2-B (ver documentos/handoff_fase3_2b_eventos.md): modelo de la tabla `eventos`.
 
 export type AccionEvento =
-    | 'VENTA_CREAR' | 'VENTA_ANULAR' | 'VENTA_FACTURAR'
+    | 'VENTA_CREAR' | 'VENTA_ANULAR' | 'VENTA_FACTURAR' | 'VENTA_REASIGNAR_CLIENTE'
     | 'NC_EMITIR'
     | 'CAJA_ABRIR' | 'CAJA_MODIFICAR' | 'CAJA_CERRAR' | 'CAJA_REABRIR' | 'CAJA_ELIMINAR'
     | 'CAJA_MOVIMIENTO_CREAR' | 'CAJA_MOVIMIENTO_ANULAR' | 'CAJA_MOVIMIENTO_ELIMINAR'

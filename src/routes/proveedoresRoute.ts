@@ -189,6 +189,18 @@ router.get('/cuenta/proximo-vencimiento/:idProveedor', async (req:Request, res:R
     }
 });
 
+// Facturas con pendiente del proveedor: alimenta el selector "Factura a pagar" del diálogo de pago.
+router.get('/facturas-pendientes/:idProveedor', async (req:Request, res:Response) => {
+    try{
+        res.json(await ProveedorCuentaRepo.ObtenerFacturasPendientes(Number(req.params.idProveedor)));
+
+    } catch(error:any){
+        let msg = "Error al obtener las facturas pendientes del proveedor nro " + req.params.idProveedor + ".";
+        logger.error(msg + " " + error.message);
+        res.status(500).send(msg);
+    }
+});
+
 router.post('/factura', async (req:Request, res:Response) => {
     try{
         const { usuarioId, puestoId } = datosAuditoria(req);

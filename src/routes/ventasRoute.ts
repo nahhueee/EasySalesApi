@@ -80,6 +80,18 @@ router.post('/guardar-factura', async (req:Request, res:Response, next) => {
     }
 });
 
+router.post('/reasignar-cliente', async (req:Request, res:Response, next) => {
+    try{
+        res.json(await VentasRepo.ReasignarCliente(req.body, auditoriaDesdeRequest(req)));
+
+    } catch(error:any){
+        // Los rechazos de regla (venta anulada, con NC, etc.) ya vienen como AppError con su mensaje.
+        if (error instanceof AppError) return next(error);
+
+        next(new AppError(CodigoError.INTERNAL_ERROR, 'Error al reasignar el cliente de la venta.', 500, { modulo: 'ventasRoute.reasignar-cliente' }, error));
+    }
+});
+
 router.put('/eliminar', async (req:Request, res:Response, next) => {
     try{
         const { usuarioId, puestoId } = datosAuditoria(req);

@@ -433,6 +433,104 @@ class VentasRepository{
         }
     }
 
+    // Reasigna una venta de Consumidor Final (id 1) a un cliente registrado y le arma la libreta
+    // (documentos/handoff_reasignar_cliente_venta.md). Es un endpoint aparte de GuardarFactura a
+    // propósito: GuardarFactura corre cuando ARCA ya aprobó el CAE y no se puede arriesgar su rollback.
+    // IMPORTANTE: el criterio de qué movimientos postea una venta es el mismo que el de Agregar()
+    // (bloque "Libreta completa"). Si cambia uno, cambia el otro.
+    async ReasignarCliente(data:any, auditoria?: Auditoria){
+        const rechazo = (mensaje:string, status = 409, contexto:object = {}) =>
+            new AppError(CodigoError.VALIDACION, mensaje, status, { modulo: 'ventasRepository.ReasignarCliente', ...contexto });
+
+        const idVenta = Number(data?.idVenta);
+        const idClienteNuevo = Number(data?.idClienteNuevo);
+        if (!Number.isInteger(idVenta) || idVenta <= 0) throw rechazo('Falta la venta a reasignar.', 400);
+        if (!Number.isInteger(idClienteNuevo) || idClienteNuevo <= 0) throw rechazo('Falta el cliente destino.', 400);
+
+        const connection = await db.getConnection();
+
+        try {
+            await connection.beginTransaction();
+
+            const [ventaRows] = await connection.query(
+                "SELECT id, idCliente, total, fechaBaja FROM ventas WHERE id = ? FOR UPDATE", [idVenta]);
+            const venta = (ventaRows as any[])[0];
+            if (!venta) {
+                throw new AppError(CodigoError.NOT_FOUND, 'La venta no existe.', 404,
+                    { modulo: 'ventasRepository.ReasignarCliente', idVenta });
+            }
+            if (venta.fechaBaja !== null) throw rechazo('La venta está anulada.', 409, { idVenta });
+            if (Number(venta.idCliente) !== 1) throw rechazo('Solo se pueden reasignar ventas de Consumidor Final.', 409, { idVenta });
+
+            const [clienteRows] = await connection.query(
+                "SELECT id FROM clientes WHERE id = ? AND fechaBaja IS NULL", [idClienteNuevo]);
+            if (idClienteNuevo === 1 || (clienteRows as any[]).length === 0) {
+                throw rechazo('El cliente destino no es válido.', 400, { idVenta, idClienteNuevo });
+            }
+
+            const [ncRows] = await connection.query("SELECT id FROM notas_credito WHERE idVenta = ? LIMIT 1", [idVenta]);
+            if ((ncRows as any[]).length > 0) throw rechazo('La venta tiene notas de crédito.', 409, { idVenta });
+
+            const [pedidoRows] = await connection.query("SELECT id FROM pedidos WHERE idVentaGenerada = ? LIMIT 1", [idVenta]);
+            if ((pedidoRows as any[]).length > 0) throw rechazo('La venta viene de un pedido.', 409, { idVenta });
+
+            const [pagoRows] = await connection.query("SELECT realizado FROM ventas_pago WHERE idVenta = ?", [idVenta]);
+            const pago = (pagoRows as any[])[0];
+            if (!pago || !pago.realizado) throw rechazo('La venta no está paga por completo.', 409, { idVenta });
+
+            const [detalleRows] = await connection.query(
+                " SELECT vd.monto, vd.origen, tp.nombre FROM ventas_pagos_detalle vd " +
+                " INNER JOIN tipos_pago tp ON tp.id = vd.idTPago " +
+                " WHERE vd.idVenta = ? ORDER BY vd.id", [idVenta]);
+            const detalles = detalleRows as any[];
+            const MEDIOS_NO_MOVIBLES = ['CUENTA CORRIENTE', 'SALDO A FAVOR', 'SEÑA'];
+            if (detalles.some(d => MEDIOS_NO_MOVIBLES.includes(String(d.nombre).toUpperCase()))) {
+                throw rechazo('La venta tiene pagos que no se pueden mover.', 409, { idVenta });
+            }
+
+            await connection.query("UPDATE ventas SET idCliente = ? WHERE id = ?", [idClienteNuevo, idVenta]);
+
+            await CuentaCorrienteRepo.RegistrarMovimiento(connection, {
+                idCliente: idClienteNuevo,
+                tipo: 'venta',
+                descripcion: `Venta #${idVenta} (reasignada desde Consumidor Final)`,
+                debe: Number(venta.total),
+                idReferencia: idVenta
+            });
+
+            for (const d of detalles) {
+                if (d.origen === 'venta' && Number(d.monto) > 0) {
+                    await CuentaCorrienteRepo.RegistrarMovimiento(connection, {
+                        idCliente: idClienteNuevo,
+                        tipo: 'entrega',
+                        descripcion: `Pago: ${d.nombre}`,
+                        haber: Number(d.monto),
+                        idReferencia: idVenta
+                    });
+                }
+            }
+
+            await EventosRepo.Registrar(connection, {
+                accion: 'VENTA_REASIGNAR_CLIENTE',
+                entidad: 'ventas',
+                entidadId: idVenta,
+                datosAntes: { idCliente: 1 },
+                datosDespues: { idCliente: idClienteNuevo },
+                descripcion: `Venta #${idVenta} reasignada de Consumidor Final al cliente #${idClienteNuevo}`,
+                auditoria: auditoria ?? { usuarioId: null, puestoId: null },
+            });
+
+            await connection.commit();
+            return { ok: true, idVenta, idCliente: idClienteNuevo };
+
+        } catch (error:any) {
+            await connection.rollback();
+            throw error;
+        } finally {
+            connection.release();
+        }
+    }
+
     async GuardarFactura(data:any, auditoria?: Auditoria){
         const connection = await db.getConnection();
         

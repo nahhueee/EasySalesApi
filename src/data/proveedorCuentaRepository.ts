@@ -8,7 +8,22 @@ import { EventosRepo } from './eventosRepository';
 import { auditoriaDesde } from '../utils/auditoria';
 import { ID_TIPO_PAGO_EFECTIVO } from './cuentasCorsRepository';
 
-export type TipoMovimientoProveedor = 'apertura' | 'factura' | 'pago' | 'nota_credito' | 'ajuste';
+// 'descuento' (haber) y 'recargo' (debe): ajuste que se aplica al pagar una factura completa.
+// Su idReferencia apunta al PAGO que lo originó (documentos/handoff_proveedores_pago_factura_ajuste.md §3).
+export type TipoMovimientoProveedor = 'apertura' | 'factura' | 'pago' | 'nota_credito' | 'ajuste' | 'descuento' | 'recargo';
+
+const redondear2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+// Pendiente de una factura (handoff §3): monto + recargos − pagos − descuentos, todos no anulados.
+// Los DECIMAL llegan como string desde mysql2: se convierte con Number antes de operar.
+const SQL_PENDIENTE_FACTURA = `
+    SELECT f.debe
+         + COALESCE((SELECT SUM(r.debe)  FROM proveedor_cuenta_movimientos r JOIN proveedor_cuenta_movimientos p ON p.id = r.idReferencia
+                     WHERE r.tipo = 'recargo' AND r.anulado = 0 AND p.idReferencia = f.id), 0)
+         - COALESCE((SELECT SUM(p.haber) FROM proveedor_cuenta_movimientos p
+                     WHERE p.tipo = 'pago' AND p.anulado = 0 AND p.idReferencia = f.id), 0)
+         - COALESCE((SELECT SUM(d.haber) FROM proveedor_cuenta_movimientos d JOIN proveedor_cuenta_movimientos p ON p.id = d.idReferencia
+                     WHERE d.tipo = 'descuento' AND d.anulado = 0 AND p.idReferencia = f.id), 0) AS pendiente`;
 
 export interface MovimientoProveedor {
     idProveedor: number;
@@ -219,6 +234,69 @@ class ProveedorCuentaRepository {
             ) as [any[], any];
             const nombreMedioPago = tipoPagoRows[0]?.nombre ?? 'medio de pago desconocido';
 
+            // Pago vinculado a una factura pendiente, con recargo/descuento opcional (handoff §4.2).
+            // Todo se valida ANTES de insertar nada: un rechazo no deja movimientos ni SALIDA de caja.
+            const idFacturaElegida: number | null = data.idFactura ? Number(data.idFactura) : null;
+            const ajusteIn = data.ajuste ?? null;
+            let ajusteMonto = 0;
+            let comprobanteFactura: string | null = null;
+
+            if (idFacturaElegida && data.comprobante) {
+                await connection.rollback();
+                return "No se puede indicar una factura y un nro de comprobante a la vez.";
+            }
+            if (ajusteIn && !idFacturaElegida) {
+                await connection.rollback();
+                return "El recargo/descuento solo se puede aplicar sobre una factura.";
+            }
+
+            if (idFacturaElegida) {
+                // Lock del proveedor (después del de la caja: orden global caja -> proveedor) para que
+                // dos pagos simultáneos a la misma factura no pasen los dos el control de pendiente.
+                await connection.query('SELECT id FROM proveedores WHERE id = ? FOR UPDATE', [data.idProveedor]);
+
+                const [facRows] = await connection.query(
+                    `${SQL_PENDIENTE_FACTURA}, f.comprobante
+                     FROM proveedor_cuenta_movimientos f
+                     WHERE f.id = ? AND f.tipo = 'factura' AND f.idProveedor = ? AND f.anulado = 0`,
+                    [idFacturaElegida, data.idProveedor]
+                ) as [any[], any];
+                const pendienteFactura = facRows[0] ? redondear2(Number(facRows[0].pendiente)) : 0;
+
+                if (!facRows[0] || !(pendienteFactura > 0)) {
+                    await connection.rollback();
+                    return "La factura no existe, no es de este proveedor o ya está saldada.";
+                }
+                comprobanteFactura = facRows[0].comprobante ?? null;
+
+                if (!ajusteIn) {
+                    if (redondear2(monto) > pendienteFactura) {
+                        await connection.rollback();
+                        return `El pago supera lo que falta pagar de la factura ($${pendienteFactura}).`;
+                    }
+                } else {
+                    const numero = Number(ajusteIn.numero);
+                    const esDescuento = ajusteIn.tipo === 'descuento';
+                    if ((ajusteIn.tipo !== 'descuento' && ajusteIn.tipo !== 'recargo')
+                        || (ajusteIn.modo !== 'porcentaje' && ajusteIn.modo !== 'monto')
+                        || !(numero > 0)) {
+                        await connection.rollback();
+                        return "El recargo/descuento no es válido.";
+                    }
+                    ajusteMonto = redondear2(ajusteIn.modo === 'porcentaje' ? pendienteFactura * numero / 100 : numero);
+                    if (!(ajusteMonto > 0) || (esDescuento && ajusteMonto >= pendienteFactura)) {
+                        await connection.rollback();
+                        return "El recargo/descuento no es válido.";
+                    }
+                    const totalAjustado = esDescuento ? pendienteFactura - ajusteMonto : pendienteFactura + ajusteMonto;
+                    if (redondear2(monto) !== redondear2(totalAjustado)) {
+                        await connection.rollback();
+                        return "El monto no coincide con la factura más el recargo/descuento.";
+                    }
+                }
+            }
+
+            // Solo la factura creada en el acto (compra contado); la elegida ya existía.
             let idFactura: number | null = null;
             if (data.comprobante) {
                 const factura = await this.RegistrarMovimiento(connection, {
@@ -233,6 +311,7 @@ class ProveedorCuentaRepository {
 
             let descripcionPago = `Pago a proveedor ${proveedor.nombre} - ${nombreMedioPago}`;
             if (data.comprobante) descripcionPago += ` - comp. ${data.comprobante}`;
+            if (idFacturaElegida) descripcionPago += ` - fact. ${comprobanteFactura ?? '#' + idFacturaElegida}`;
             if (data.observacion) descripcionPago += ` - ${data.observacion}`;
 
             const pago = await this.RegistrarMovimiento(connection, {
@@ -242,8 +321,23 @@ class ProveedorCuentaRepository {
                 haber: monto,
                 idTipoPago: Number(data.idTipoPago),
                 idCaja: idCajaImputada,
-                idReferencia: idFactura
+                idReferencia: idFacturaElegida ?? idFactura
             });
+
+            // Recargo/descuento: movimiento propio, vinculado al PAGO (no a la factura, para no
+            // mezclarse con los 'ajuste' de anulación). No toca la caja: solo sale lo pagado.
+            if (ajusteIn) {
+                const esDescuento = ajusteIn.tipo === 'descuento';
+                const detalle = ajusteIn.modo === 'porcentaje' ? `${Number(ajusteIn.numero)}%` : `$${Number(ajusteIn.numero)}`;
+                await this.RegistrarMovimiento(connection, {
+                    idProveedor: data.idProveedor,
+                    tipo: esDescuento ? 'descuento' : 'recargo',
+                    descripcion: `${esDescuento ? 'Descuento' : 'Recargo'} ${detalle} sobre factura ${comprobanteFactura ?? '#' + idFacturaElegida} - pago #${pago.id}`,
+                    debe: esDescuento ? undefined : ajusteMonto,
+                    haber: esDescuento ? ajusteMonto : undefined,
+                    idReferencia: pago.id
+                });
+            }
 
             // Si se imputó a una caja (efectivo), registramos la SALIDA en la misma
             // transacción: atomicidad no negociable.
@@ -279,6 +373,8 @@ class ProveedorCuentaRepository {
                     monto,
                     idCaja: idCajaImputada,
                     idTipoPago: Number(data.idTipoPago),
+                    ...(idFacturaElegida ? { idFactura: idFacturaElegida } : {}),
+                    ...(ajusteIn ? { ajuste: { tipo: ajusteIn.tipo, modo: ajusteIn.modo, numero: Number(ajusteIn.numero), monto: ajusteMonto } } : {}),
                 },
                 descripcion: `Pago a proveedor ${proveedor.nombre} por $${monto} - ${nombreMedioPago}`,
                 auditoria,
@@ -354,6 +450,43 @@ class ProveedorCuentaRepository {
 
         } catch (error:any) {
             await connection.rollback();
+            throw error;
+        } finally {
+            connection.release();
+        }
+    }
+
+    // Facturas del proveedor que todavía tienen pendiente (handoff_proveedores_pago_factura_ajuste.md §4.1).
+    // Más próximas a vencer primero; las sin vencimiento al final. Solo lectura.
+    async ObtenerFacturasPendientes(idProveedor:number): Promise<any[]> {
+        const connection = await db.getConnection();
+
+        try {
+            const [rows] = await connection.query(
+                `${SQL_PENDIENTE_FACTURA}, f.id, f.comprobante, f.fecha, f.fechaVencimiento, f.debe AS monto
+                 FROM proveedor_cuenta_movimientos f
+                 WHERE f.idProveedor = ? AND f.tipo = 'factura' AND f.anulado = 0
+                 ORDER BY (f.fechaVencimiento IS NULL), f.fechaVencimiento ASC, f.id ASC`,
+                [idProveedor]
+            ) as [any[], any];
+
+            return rows
+                .map(r => {
+                    const monto = Number(r.monto);
+                    const pendiente = redondear2(Number(r.pendiente));
+                    return {
+                        id: r.id,
+                        comprobante: r.comprobante,
+                        fecha: r.fecha,
+                        fechaVencimiento: r.fechaVencimiento,
+                        monto,
+                        pagado: redondear2(monto - pendiente),
+                        pendiente
+                    };
+                })
+                .filter(f => f.pendiente > 0);
+
+        } catch (error) {
             throw error;
         } finally {
             connection.release();
@@ -608,6 +741,27 @@ class ProveedorCuentaRepository {
                 'UPDATE proveedor_cuenta_movimientos SET anulado = 1 WHERE id = ?', [movimiento.id]
             );
 
+            // Recargo/descuento que originó este pago: se compensa por separado y se marca anulado,
+            // así la factura vuelve a quedar pendiente por el monto completo. No toca la caja.
+            const [ajustesPago] = await connection.query(
+                `SELECT id, tipo, debe, haber FROM proveedor_cuenta_movimientos
+                 WHERE idReferencia = ? AND tipo IN ('descuento', 'recargo') AND anulado = 0`,
+                [movimiento.id]
+            ) as [any[], any];
+            const idsAjustesExtra: number[] = [];
+            for (const aj of ajustesPago) {
+                const compensacion = await this.RegistrarMovimiento(connection, {
+                    idProveedor: movimiento.idProveedor,
+                    tipo: 'ajuste',
+                    descripcion: `Anulación de ${aj.tipo} #${aj.id} (pago #${movimiento.id})`,
+                    debe: aj.tipo === 'descuento' ? parseFloat(aj.haber) : undefined,
+                    haber: aj.tipo === 'recargo' ? parseFloat(aj.debe) : undefined,
+                    idReferencia: aj.id
+                });
+                await connection.query('UPDATE proveedor_cuenta_movimientos SET anulado = 1 WHERE id = ?', [aj.id]);
+                idsAjustesExtra.push(compensacion.id);
+            }
+
             // La ENTRADA compensatoria apunta al movimiento de AJUSTE, no al pago original, para
             // mantener la relación 1:1 entre fila de caja y fila de ledger.
             if (movCaja) {
@@ -631,7 +785,7 @@ class ProveedorCuentaRepository {
                     monto: Number(movimiento.haber),
                     idCaja: movCaja ? movCaja.idCaja : null,
                 },
-                datosDespues: { idMovimientoAjuste: ajuste.id },
+                datosDespues: { idMovimientoAjuste: ajuste.id, ...(idsAjustesExtra.length ? { idMovimientosAjusteExtra: idsAjustesExtra } : {}) },
                 descripcion: `Anulación del pago a proveedor #${movimiento.id} por $${movimiento.haber}`,
                 auditoria,
             });
