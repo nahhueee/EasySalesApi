@@ -16,46 +16,57 @@ import { ImpresionTermicaServ } from '../services/impresionTermicaService';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
 import { datosAuditoria } from '../utils/auditoria';
+import { destinoPrincipal, resolverDestinoComprobante, resolverDestinoPorPapel } from '../services/impresion/destinoImpresion';
 const ComprobanteServ = new ComprobanteService();
 
 //#region IMPRESION DE PDFS
 const fs = require('fs');
 
 
-router.post('/imprimir-pdf', async (req: Request, res: Response) => {
+// handoff_impresora_a4_facturas.md §4.4: el destino se resuelve ANTES de generar el PDF (un 400 no gasta render).
+// Errores como {code, message}: un AppError sale tal cual; cualquier otro se envuelve con el mismo mensaje de siempre.
+router.post('/imprimir-pdf', async (req: Request, res: Response, next) => {
   try {
     const venta = req.body.venta;
     const tipoComprobante = req.body.tipoComprobante;
     const parametrosImpresion = await ParametrosRepo.ObtenerParametrosImpresion();
-    const pdfBuffer = await ComprobanteServ.generarComprobantePDF(venta, parametrosImpresion, tipoComprobante)
+
+    // Solo la factura sigue la config de A4; el ticket interno va siempre por la principal y ignora `destino`.
+    const destino = tipoComprobante === 'factura'
+      ? resolverDestinoComprobante(parametrosImpresion, req.body.destino)
+      : destinoPrincipal(parametrosImpresion);
+    const pdfBuffer = await ComprobanteServ.generarComprobantePDF(venta, { ...parametrosImpresion, papel: destino.papel }, tipoComprobante)
 
     //Enviar a la impresora (driver o ESC/POS según los parámetros; el servicio maneja el temporal)
-    await ImpresionTermicaServ.imprimirPDF(pdfBuffer, parametrosImpresion, parametrosImpresion.papel);
+    await ImpresionTermicaServ.imprimirPDF(pdfBuffer, parametrosImpresion, destino);
 
     res.status(200).json('OK');
 
   } catch (error: any) {
-    let msg = "Error al imprimir el documento.";
+    const msg = "Error al imprimir el documento.";
     logger.error(msg + " " + error.message);
-    res.status(500).send(msg);
+    if (error instanceof AppError) return next(error);
+    next(new AppError(CodigoError.INTERNAL_ERROR, msg, 500, { modulo: 'filesRoute.imprimir-pdf' }, error));
   }
 });
 
-router.post('/imprimir-pdf-nota-credito', async (req: Request, res: Response) => {
+router.post('/imprimir-pdf-nota-credito', async (req: Request, res: Response, next) => {
   try {
     const nc = req.body.nc;
     const parametrosImpresion = await ParametrosRepo.ObtenerParametrosImpresion();
-    const pdfBuffer = await ComprobanteServ.generarNotaCreditoPDF(nc, parametrosImpresion);
+    const destino = resolverDestinoComprobante(parametrosImpresion, req.body.destino);
+    const pdfBuffer = await ComprobanteServ.generarNotaCreditoPDF(nc, { ...parametrosImpresion, papel: destino.papel });
 
     //Enviar a la impresora (driver o ESC/POS según los parámetros; el servicio maneja el temporal)
-    await ImpresionTermicaServ.imprimirPDF(pdfBuffer, parametrosImpresion, parametrosImpresion.papel);
+    await ImpresionTermicaServ.imprimirPDF(pdfBuffer, parametrosImpresion, destino);
 
     res.status(200).json('OK');
 
   } catch (error: any) {
-    let msg = "Error al imprimir la nota de crédito.";
+    const msg = "Error al imprimir la nota de crédito.";
     logger.error(msg + " " + error.message);
-    res.status(500).send(msg);
+    if (error instanceof AppError) return next(error);
+    next(new AppError(CodigoError.INTERNAL_ERROR, msg, 500, { modulo: 'filesRoute.imprimir-pdf-nota-credito' }, error));
   }
 });
 
@@ -173,14 +184,15 @@ async function generarResumenCajaPDF(req: Request): Promise<{ pdf: Buffer; param
 router.post('/imprimir-resumen-caja', async (req: Request, res: Response, next) => {
   try {
     const { pdf, parametros, papel: papelEfectivo } = await generarResumenCajaPDF(req);
+    const destino = resolverDestinoPorPapel(parametros, papelEfectivo);   // §2.5: A4 -> impresora A4 (o 400)
 
     try {
-      await ImpresionTermicaServ.imprimirPDF(pdf, parametros, papelEfectivo);
+      await ImpresionTermicaServ.imprimirPDF(pdf, parametros, destino);
     } catch (errorImpresion: any) {
       if (errorImpresion instanceof AppError) throw errorImpresion;   // ya trae el mensaje claro (ESC/POS)
-      logger.error(`Resumen de caja: falló la impresión en "${parametros.impresora}". ${errorImpresion?.message ?? errorImpresion}`);
+      logger.error(`Resumen de caja: falló la impresión en "${destino.impresora}". ${errorImpresion?.message ?? errorImpresion}`);
       throw new AppError(CodigoError.INTERNAL_ERROR,
-        `No se pudo imprimir en la impresora configurada (${parametros.impresora ?? 'sin nombre'}). Revisá que esté encendida y conectada.`,
+        `No se pudo imprimir en la impresora configurada (${destino.impresora ?? 'sin nombre'}). Revisá que esté encendida y conectada.`,
         500, { modulo: 'filesRoute.imprimir-resumen-caja' }, errorImpresion);
     }
 

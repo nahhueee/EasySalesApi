@@ -28,3 +28,4 @@ PARA CLAUDE, cuando te pida "traducime el changelog pendiente" antes de un relea
 No edites este archivo vos mismo salvo que te lo pida explícitamente — el que lo
 vacía y archiva en CHANGELOG.md es el script de release (build-changelog.js).
 -->
+- [mejora] impresora A4 para facturas y NC: columnas impresoraA4/destinoFactura, ruteo Ticket/A4/Preguntar en imprimir-pdf, imprimir-pdf-nota-credito e imprimir-resumen-caja (A4 va a la impresora A4; sin ella 400)

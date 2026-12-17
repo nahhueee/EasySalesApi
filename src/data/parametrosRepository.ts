@@ -58,6 +58,9 @@ const CAMPOS_IMPRESION: Record<string, (v: any) => any> = {
   mostrarNombre:        booleano,
   // Impresión térmica directa (handoff_impresion_escpos.md §4). Valor inválido => undefined => se ignora.
   modoImpresion:        (v: any) => { const m = String(v ?? '').trim().toUpperCase(); return (m === 'DRIVER' || m === 'ESCPOS') ? m : undefined; },
+  // Segunda impresora A4 (handoff_impresora_a4_facturas.md §4.1). Valor inválido => undefined => se ignora.
+  impresoraA4:          textoOpcional(100),
+  destinoFactura:       (v: any) => { const d = String(v ?? '').trim().toUpperCase(); return (d === 'TICKET' || d === 'A4' || d === 'PREGUNTAR') ? d : undefined; },
   escposUmbral:         enteroEnRango(60, 220),
   escposAvance:         enteroEnRango(0, 10),
   escposAncho:          (v: any) => { const n = enteroEstricto(v); return (n === 384 || n === 512 || n === 576) ? n : undefined; },

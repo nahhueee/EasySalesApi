@@ -7,6 +7,7 @@ import { ParametrosRepo } from '../data/parametrosRepository';
 import { ComprobanteService } from '../services/comprobanteService';
 import { auditoriaDesdeRequest } from '../utils/auditoria';
 import { ImpresionTermicaServ } from '../services/impresionTermicaService';
+import { destinoPrincipal } from '../services/impresion/destinoImpresion';
 import { v4 as uuid } from 'uuid';
 
 const router: Router = Router();
@@ -98,7 +99,7 @@ router.post('/imprimir-pdf/:id', async (req: Request, res: Response) => {
         const pdfBuffer = await ComprobanteServ.generarPedidoPDF(pedido, detalles, parametrosImpresion);
 
         // Enviar a la impresora configurada (driver o ESC/POS; el servicio maneja el temporal)
-        await ImpresionTermicaServ.imprimirPDF(pdfBuffer, parametrosImpresion, parametrosImpresion.papel);
+        await ImpresionTermicaServ.imprimirPDF(pdfBuffer, parametrosImpresion, destinoPrincipal(parametrosImpresion));
 
         res.status(200).json('OK');
 

@@ -48,11 +48,11 @@ function mockRaster400() {
 
 let original: any;
 beforeAll(async () => {
-  original = await q1<any>('SELECT impresora, papel, modoImpresion, escposUmbral, escposAvance, escposAncho FROM parametros_impresion');
+  original = await q1<any>('SELECT impresora, papel, modoImpresion, escposUmbral, escposAvance, escposAncho, impresoraA4, destinoFactura FROM parametros_impresion');
 });
 afterAll(async () => {
-  await q('UPDATE parametros_impresion SET impresora = ?, papel = ?, modoImpresion = ?, escposUmbral = ?, escposAvance = ?, escposAncho = ?',
-    [original.impresora, original.papel, original.modoImpresion, original.escposUmbral, original.escposAvance, original.escposAncho]);
+  await q('UPDATE parametros_impresion SET impresora = ?, papel = ?, modoImpresion = ?, escposUmbral = ?, escposAvance = ?, escposAncho = ?, impresoraA4 = ?, destinoFactura = ?',
+    [original.impresora, original.papel, original.modoImpresion, original.escposUmbral, original.escposAvance, original.escposAncho, original.impresoraA4, original.destinoFactura]);
   // El afterAll global (test/setup/afterEnv.ts) corre ANTES que este y ya cerró el pool; q() lo
   // reabre, así que hay que volver a cerrarlo o Jest queda colgado.
   await cerrarDb();
@@ -127,7 +127,9 @@ describe('ESCPOS 80mm', () => {
   });
 
   test('CA-09: A4 y 58mm siguen por el driver', async () => {
-    await configurar({ modoImpresion: 'ESCPOS' });
+    // Cambio de regla pedido en handoff_impresora_a4_facturas.md §2.5 (2026-12-15) y CA-13: el resumen A4 sale por la
+    // impresora A4, que hoy no existe sin `impresoraA4`; por eso este caso la configura. El caso 58mm no cambia.
+    await configurar({ modoImpresion: 'ESCPOS', impresoraA4: 'TEST-A4' });
     mockRaster400();
     const { espia } = espiarExecFile();
 
