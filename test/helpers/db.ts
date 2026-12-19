@@ -8,25 +8,37 @@ const config = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'c
 if (config.db.database !== 'easysales_test') throw new Error('Los tests solo corren contra easysales_test.');
 
 let pool: mysql.Pool | null = null;
+// Una vez que el afterAll global (test/setup/afterEnv.ts) cerró el pool, los afterAll propios de cada archivo
+// (que corren DESPUÉS) lo reabren al consultar; nadie lo volvería a cerrar y Jest queda colgado. Con este flag,
+// cada consulta posterior cierra el pool al terminar.
+let cerradoPorSetup = false;
+async function cerrarSiCorresponde() {
+  if (cerradoPorSetup && pool) { const p = pool; pool = null; await p.end(); }
+}
 function obtenerPool() {
   if (!pool) pool = mysql.createPool({ ...config.db, connectionLimit: 2 });
   return pool;
 }
 
 export async function q<T = any>(sql: string, params: any[] = []): Promise<T[]> {
-  const [rows] = await obtenerPool().query(sql, params);
-  return rows as T[];
+  try {
+    const [rows] = await obtenerPool().query(sql, params);
+    return rows as T[];
+  } finally { await cerrarSiCorresponde(); }
 }
 export async function q1<T = any>(sql: string, params: any[] = []): Promise<T> {
   return (await q<T>(sql, params))[0];
 }
 /** INSERT directo (datos de prueba que la API no crea): devuelve el insertId. */
 export async function insertar(sql: string, params: any[] = []): Promise<number> {
-  const [r]: any = await obtenerPool().query(sql, params);
-  return r.insertId;
+  try {
+    const [r]: any = await obtenerPool().query(sql, params);
+    return r.insertId;
+  } finally { await cerrarSiCorresponde(); }
 }
 export async function cerrarDb() {
-  if (pool) { await pool.end(); pool = null; }
+  cerradoPorSetup = true;
+  if (pool) { const p = pool; pool = null; await p.end(); }
 }
 
 // --- consultas de verificación usadas por varios tests ---
@@ -69,10 +81,12 @@ export async function contar(tabla: string, where = '1=1', params: any[] = []) {
 }
 /** Crea una caja de test (abierta o cerrada) y devuelve su id. */
 export async function crearCaja(finalizada = false, inicial = 0): Promise<number> {
-  const [r]: any = await obtenerPool().query(
-    `INSERT INTO cajas (idResponsable, fecha, hora, inicial, ventas, entradas, salidas, finalizada)
-     VALUES (2, CURDATE(), '08:00', ?, 0, 0, 0, ?)`, [inicial, finalizada ? 1 : 0]);
-  return r.insertId;
+  try {
+    const [r]: any = await obtenerPool().query(
+      `INSERT INTO cajas (idResponsable, fecha, hora, inicial, ventas, entradas, salidas, finalizada)
+       VALUES (2, CURDATE(), '08:00', ?, 0, 0, 0, ?)`, [inicial, finalizada ? 1 : 0]);
+    return r.insertId;
+  } finally { await cerrarSiCorresponde(); }
 }
 export async function cerrarCaja(id: number) {
   await q('UPDATE cajas SET finalizada = 1 WHERE id = ?', [id]);
