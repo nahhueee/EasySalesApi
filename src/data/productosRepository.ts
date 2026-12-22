@@ -518,6 +518,12 @@ class ProductosRepository{
             // Si vienen precios[], usamos los de la lista default; si no, usamos los campos top-level
             const precioBase = ResolverPrecioBase(data);
 
+            // Alta con varios proveedores (pestaña "Proveedores"): el principal define el espejo
+            // productos.idProveedor. Sin la lista (ej. importación Excel) sigue valiendo data.idProveedor.
+            const proveedores: any[] = Array.isArray(data.proveedores) ? data.proveedores : [];
+            const principal = proveedores.find(p => p.esPrincipal) ?? proveedores[0];
+            const idProveedor = principal ? principal.idProveedor : (data.idProveedor || null);
+
             const consulta = `INSERT INTO productos(codigo,nombre,cantidad,tipoPrecio,sumarIva,costo,precio,redondeo,porcentaje,faltante,vencimiento,unidad,imagen,soloPrecio,idCategoria,idProveedor,marca,vehiculo,aplicacion)
                               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
 
@@ -537,7 +543,7 @@ class ProductosRepository{
                                 data.imagen,
                                 data.soloPrecio ? 1 : 0,
                                 data.idCategoria || null,
-                                data.idProveedor || null,
+                                idProveedor,
                                 // Rubro repuestos (Fase 2 PR 2.1) - texto libre, null cuando no aplica.
                                 data.marca || null,
                                 data.vehiculo || null,
@@ -550,7 +556,16 @@ class ProductosRepository{
             // productos.idProveedor y nunca creaba la fila en la tabla nueva, asi que el tab
             // "Proveedores" salia vacio en todo producto creado despues del backfill de la
             // migracion 20260908120000 (226 productos huerfanos en la base del cliente).
-            await SincronizarProveedorPrincipal(connection, idProducto, data.idProveedor || null, precioBase.costo ?? null);
+            if (principal) {
+                for (const p of proveedores) {
+                    await connection.query(
+                        `INSERT INTO productos_proveedores (idProducto, idProveedor, codigoProveedor, costo, esPrincipal, fechaActualizacion)
+                         VALUES (?, ?, ?, ?, ?, NOW())`,
+                        [idProducto, p.idProveedor, p.codigoProveedor || null, p.costo ?? null, p === principal ? 1 : 0]);
+                }
+            } else {
+                await SincronizarProveedorPrincipal(connection, idProducto, idProveedor, precioBase.costo ?? null);
+            }
 
             // Upsert en productos_precios
             await UpsertPreciosProducto(connection, idProducto, data);
