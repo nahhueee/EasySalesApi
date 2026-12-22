@@ -113,3 +113,8 @@ _(sin entradas registradas para esta versión)_
 
 _(sin entradas registradas para esta versión)_
 
+## 2.9.7 — 2026-12-22
+
+**Mejoras**
+- impresora A4 para facturas y NC: columnas impresoraA4/destinoFactura, ruteo Ticket/A4/Preguntar en imprimir-pdf, imprimir-pdf-nota-credito e imprimir-resumen-caja (A4 va a la impresora A4; sin ella 400)
+

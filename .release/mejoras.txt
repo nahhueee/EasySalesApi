@@ -1,0 +1,1 @@
+impresora A4 para facturas y NC: columnas impresoraA4/destinoFactura, ruteo Ticket/A4/Preguntar en imprimir-pdf, imprimir-pdf-nota-credito e imprimir-resumen-caja (A4 va a la impresora A4; sin ella 400)
