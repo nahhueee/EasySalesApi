@@ -28,3 +28,4 @@ PARA CLAUDE, cuando te pida "traducime el changelog pendiente" antes de un relea
 No edites este archivo vos mismo salvo que te lo pida explícitamente — el que lo
 vacía y archiva en CHANGELOG.md es el script de release (build-changelog.js).
 -->
+- [mejora] heartbeat manda a adminserver la lista de puestos (nombre, so, version de front, ultimo visto) para soporte

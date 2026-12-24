@@ -49,6 +49,34 @@ const PAUSADO_PATH                      = path.join(ROOT_DIR, 'updater', 'pausad
 // Estado del último intento de backup — escrito por backupService tras cada ejecución
 const BACKUP_ESTADO_PATH                = path.join(ROOT_DIR, 'src', 'log', 'backup-estado.json');
 
+// AdminServer procesa como máximo 50 puestos por heartbeat.
+const MAX_PUESTOS_HEARTBEAT = 50;
+
+export interface PuestoHeartbeat {
+    id:                 string;
+    nombre:             string | null;
+    hostname:           string | null;
+    so:                 string | null;
+    versionFront:       string | null;
+    esServidor:         boolean;
+    segundosDesdeVisto: number;
+}
+
+// Los puestos más recientemente vistos (Obtener() ya ordena por ultimoVisto DESC).
+// No incluye ipUltima: la IP local no sale del comercio.
+export async function ArmarPuestosHeartbeat(): Promise<PuestoHeartbeat[]> {
+    const puestos = await PuestosRepo.Obtener();
+    return puestos.slice(0, MAX_PUESTOS_HEARTBEAT).map(p => ({
+        id:                 p.id,
+        nombre:             p.nombre,
+        hostname:           p.hostname,
+        so:                 p.so,
+        versionFront:       p.versionFront,
+        esServidor:         p.esServidor,
+        segundosDesdeVisto: Math.max(0, Number(p.segundosDesdeVisto)),
+    }));
+}
+
 class HeartbeatService {
 
     IniciarCron(): void {
@@ -91,6 +119,18 @@ class HeartbeatService {
                 });
             }
 
+            // Lista de puestos para soporte. Si falla, el heartbeat sale igual.
+            let puestos: PuestoHeartbeat[] = [];
+            try {
+                puestos = await ArmarPuestosHeartbeat();
+            } catch (error: any) {
+                logger.warn({
+                    type: 'HEARTBEAT_WARN',
+                    message: `No se pudo armar la lista de puestos, se envía vacía: ${error.message}`,
+                    modulo: 'heartbeatService',
+                });
+            }
+
             const respuesta = await axios.post(`${config.adminUrl}heartbeat`, {
                 terminal,
                 idApp:                     config.idApp,
@@ -105,6 +145,7 @@ class HeartbeatService {
                 // El nombre de la clave es legacy ("terminal" con el sentido de máquina) y no se
                 // cambia: es contrato congelado con AdminServer (architecture.md §9.5).
                 terminalesLanActivas:      terminalesLanActivas,
+                puestos,
                 eventoActualizacion,
                 eventoActualizacionFront,
                 confirmacionFrontPendiente,
