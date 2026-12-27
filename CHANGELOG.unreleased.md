@@ -28,3 +28,5 @@ PARA CLAUDE, cuando te pida "traducime el changelog pendiente" antes de un relea
 No edites este archivo vos mismo salvo que te lo pida explícitamente — el que lo
 vacía y archiva en CHANGELOG.md es el script de release (build-changelog.js).
 -->
+
+- [mejora] ventas por vendedor y por puesto: preferencia para registrar el vendedor en cada venta (F11), corrección posterior y pestaña Vendedores en el resumen de caja

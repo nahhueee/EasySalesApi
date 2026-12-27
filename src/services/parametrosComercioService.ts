@@ -34,6 +34,8 @@ export const CLAVES_COMERCIO: Readonly<Record<string, boolean>> = {
     vencimientos: false,
     precioEditableVenta: false,
     edicionResultadoUnico: false,
+    vendedorVenta: false,
+    vendedorObligatorio: false,
 };
 
 const NOMBRES = Object.keys(CLAVES_COMERCIO);

@@ -281,6 +281,79 @@ class ResumenCajaService {
         }
     }
 
+    // Ventas de una caja agrupadas por vendedor y por puesto (handoff_ventas_por_vendedor §4.1). Va aparte de
+    // Calcular() a propósito: esa salida se congela en cajas_cierres y el vendedor se puede corregir después.
+    // Usa las mismas condiciones (VENTA_CUENTA, VPD_VENTA) para que los totales coincidan con el resumen.
+    async VentasPorVendedor(filtro: { idCaja: number }) {
+        const conn = await db.getConnection();
+
+        try {
+            const donde = 'v.idCaja = ?';
+            const params = [filtro.idCaja];
+
+            // Las ventas y las NC van en consultas separadas: en una sola con JOIN se duplican los montos.
+            const agrupar = async (columna: 'idVendedor' | 'idPuesto') => {
+                const [ventas] = await conn.query(
+                    `SELECT t.clave, COUNT(*) AS cantidadVentas, SUM(t.total) AS vendido,
+                            SUM(GREATEST(t.total - t.pagado, 0)) AS fiado
+                     FROM (SELECT v.id, v.${columna} AS clave, COALESCE(v.total, 0) AS total,
+                                  COALESCE(SUM(CASE WHEN ${VPD_VENTA} THEN vpd.monto END), 0) AS pagado
+                           FROM ventas v LEFT JOIN ventas_pagos_detalle vpd ON vpd.idVenta = v.id
+                           WHERE ${donde} AND ${VENTA_CUENTA}
+                           GROUP BY v.id, v.${columna}, v.total) t
+                     GROUP BY t.clave`, params
+                ) as [any[], any];
+                const [notas] = await conn.query(
+                    `SELECT v.${columna} AS clave, COALESCE(SUM(nc.total), 0) AS notasCredito
+                     FROM notas_credito nc INNER JOIN ventas v ON v.id = nc.idVenta
+                     WHERE ${donde} GROUP BY v.${columna}`, params
+                ) as [any[], any];
+
+                const filas = new Map<any, any>();
+                const fila = (clave: any) => {
+                    if (!filas.has(clave)) filas.set(clave, { clave, cantidadVentas: 0, vendido: 0, fiado: 0, notasCredito: 0 });
+                    return filas.get(clave);
+                };
+                for (const v of ventas) {
+                    Object.assign(fila(v.clave), { cantidadVentas: Number(v.cantidadVentas), vendido: r2(v.vendido), fiado: r2(v.fiado) });
+                }
+                for (const n of notas) fila(n.clave).notasCredito = r2(n.notasCredito);
+
+                // Neto descendente, con los sin dato al final.
+                return [...filas.values()]
+                    .map(f => ({ ...f, neto: r2(f.vendido - f.notasCredito) }))
+                    .sort((a, b) => Number(a.clave === null) - Number(b.clave === null) || b.neto - a.neto);
+            };
+
+            const porVendedor = await agrupar('idVendedor');
+            const porPuesto = await agrupar('idPuesto');
+
+            const [usuarios] = await conn.query('SELECT id, nombre, fechaBaja FROM usuarios') as [any[], any];
+            const [puestos] = await conn.query('SELECT id, COALESCE(nombre, hostname) AS nombre FROM puestos') as [any[], any];
+
+            const totales = porVendedor.reduce((t, f) => ({
+                cantidadVentas: t.cantidadVentas + f.cantidadVentas,
+                vendido: r2(t.vendido + f.vendido),
+                fiado: r2(t.fiado + f.fiado),
+                notasCredito: r2(t.notasCredito + f.notasCredito),
+                neto: r2(t.neto + f.neto),
+            }), { cantidadVentas: 0, vendido: 0, fiado: 0, notasCredito: 0, neto: 0 });
+
+            return {
+                vendedores: porVendedor.map(({ clave, ...montos }) => {
+                    const u = usuarios.find(x => x.id === clave);
+                    return { idVendedor: clave, nombre: u?.nombre ?? null, deBaja: !!u?.fechaBaja, ...montos };
+                }),
+                puestos: porPuesto.map(({ clave, ...montos }) => (
+                    { idPuesto: clave, nombre: puestos.find(x => x.id === clave)?.nombre ?? null, ...montos })),
+                totales,
+            };
+
+        } finally {
+            conn.release();
+        }
+    }
+
     // Cobros de fiado que NO están en el efectivo de esta caja: sin imputar o imputados a otra caja,
     // en la fecha de apertura de ésta. Mismo criterio que ObtenerCobrosCaja (que ya resuelve el
     // histórico de 'pago completo'); acá se descartan los de "esta-caja", que ya van en cobrosImputados.

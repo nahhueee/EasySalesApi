@@ -88,6 +88,8 @@ const conFk = [
   { hija: 'cajas_movimientos', columna: 'idPedidoPago', padre: 'pedidos_pagos', columnaPadre: 'id', nota: 'ON DELETE SET NULL' },
   // 20260626120000_notas_credito.js
   { hija: 'notas_credito', columna: 'idVenta', padre: 'ventas', columnaPadre: 'id', nota: null },
+  // 20261223100000_ventas_vendedor_puesto.js
+  { hija: 'ventas', columna: 'idVendedor', padre: 'usuarios', columnaPadre: 'id', nota: null },
   { hija: 'notas_credito_detalle', columna: 'idNotaCredito', padre: 'notas_credito', columnaPadre: 'id', nota: null },
   // 20260611120000_multiprecio.js — ojo: la tabla se llama productos_precios, no
   // "listas_precio_productos".

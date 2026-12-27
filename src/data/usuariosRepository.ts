@@ -296,8 +296,10 @@ class UsuariosRepository{
                     SELECT 1 FROM producto_precio_historial WHERE idUsuario = ?
                     UNION ALL
                     SELECT 1 FROM importaciones_costos WHERE idUsuario = ?
+                    UNION ALL
+                    SELECT 1 FROM ventas WHERE idVendedor = ?
                 ) AS tieneReferencias`,
-                [id, id, id, id, id, id]
+                [id, id, id, id, id, id, id]
             );
             const conBaja = !!refs[0].tieneReferencias;
 

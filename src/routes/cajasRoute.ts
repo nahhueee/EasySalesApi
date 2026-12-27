@@ -58,6 +58,23 @@ router.get('/:id/resumen', async (req:Request, res:Response, next) => {
     }
 });
 
+// Ventas por vendedor y por puesto. Mismo control de arqueo ciego que /resumen.
+router.get('/:id/ventas-por-vendedor', async (req:Request, res:Response, next) => {
+    try{
+        const { usuarioId } = datosAuditoria(req);
+        if (await EsArqueoCiego(usuarioId)) {
+            throw new AppError(CodigoError.VALIDACION, 'No tenés permiso para ver el resumen de la caja.', 403,
+                { modulo: 'cajasRoute.ventas-por-vendedor', idCaja: Number(req.params.id) });
+        }
+
+        res.json(await ResumenCajaServ.VentasPorVendedor({ idCaja: Number(req.params.id) }));
+
+    } catch(error:any){
+        if (error instanceof AppError) return next(error);
+        next(new AppError(CodigoError.INTERNAL_ERROR, `Error al obtener las ventas por vendedor de la caja nro ${req.params.id}.`, 500, { modulo: 'cajasRoute.ventas-por-vendedor' }, error));
+    }
+});
+
 // Cierres de una caja (Fase 3.4-C): uno por cada vez que se cerró (una caja reabierta tiene varios).
 // En arqueo ciego esperado, diferencia y fondo salen en null (ver CierreCajaServ.ObtenerCierres).
 router.get('/:id/cierres', async (req:Request, res:Response, next) => {

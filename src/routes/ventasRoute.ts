@@ -8,6 +8,7 @@ import { TerminalServ } from '../services/terminalService';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
 import { datosAuditoria, auditoriaDesdeRequest } from '../utils/auditoria';
+import { TienePermisoBackend } from '../utils/permisos';
 const router : Router  = Router();
 
 //#region OBTENER
@@ -89,6 +90,23 @@ router.post('/reasignar-cliente', async (req:Request, res:Response, next) => {
         if (error instanceof AppError) return next(error);
 
         next(new AppError(CodigoError.INTERNAL_ERROR, 'Error al reasignar el cliente de la venta.', 500, { modulo: 'ventasRoute.reasignar-cliente' }, error));
+    }
+});
+
+// Corregir el vendedor de una venta ya registrada: solo ADMINISTRADOR y ENCARGADO.
+router.put('/:id/vendedor', async (req:Request, res:Response, next) => {
+    try{
+        const { usuarioId } = datosAuditoria(req);
+        if (!(await TienePermisoBackend(usuarioId, ['ADMINISTRADOR', 'ENCARGADO']))) {
+            throw new AppError(CodigoError.VALIDACION, 'No tenés permiso para cambiar el vendedor de una venta.', 403,
+                { modulo: 'ventasRoute.vendedor', idVenta: Number(req.params.id) });
+        }
+
+        res.json(await VentasRepo.CambiarVendedor(Number(req.params.id), req.body?.idVendedor, auditoriaDesdeRequest(req)));
+
+    } catch(error:any){
+        if (error instanceof AppError) return next(error);
+        next(new AppError(CodigoError.INTERNAL_ERROR, 'Error al cambiar el vendedor de la venta.', 500, { modulo: 'ventasRoute.vendedor' }, error));
     }
 });
 

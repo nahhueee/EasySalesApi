@@ -20,6 +20,8 @@ import { TipoPago } from '../models/TipoPago';
 import { CajasRepo } from './cajasRepository';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
+import { logger } from '../logger/logger';
+import { ParametrosComercio } from '../services/parametrosComercioService';
 const moment = require('moment');
 
 class VentasRepository{
@@ -52,6 +54,9 @@ class VentasRepository{
                     venta.obsBaja = row['obsBaja'];
                     venta.idLista = row['idLista'];
                     venta.nombreLista = row['nombreLista'];
+                    venta.idVendedor = row['idVendedor'];
+                    venta.vendedor = row['vendedor'];
+                    venta.puesto = row['puesto'];
 
                     //Obtiene la lista de detalles de la venta
                     venta.detalles = await ObtenerDetalleVenta(connection, row['id']); 
@@ -203,6 +208,8 @@ class VentasRepository{
 
     //#region ABM
     async Agregar(venta:Venta, usuarioId?:number|string|null, puestoId?:string|null): Promise<string>{
+        // Antes de tomar la conexión: si el caché está vacío, ObtenerBool pide otra al pool.
+        const vendedorActivo = await ParametrosComercio.ObtenerBool('vendedorVenta');
         const connection = await db.getConnection();
 
         try {
@@ -258,6 +265,10 @@ class VentasRepository{
             //Insertamos la venta. venta.id se asigna acá (insertId de AUTO_INCREMENT) y
             //se usa de acá en adelante para detalles, factura y cuenta corriente — no mover
             //ningún uso de venta.id por encima de esta línea.
+            // El vendedor y el puesto se resuelven acá: lo que venga en el body no se guarda sin validar.
+            venta.idVendedor = await ResolverVendedor(connection, vendedorActivo, venta.idVendedor, auditoriaDesde(usuarioId, puestoId).usuarioId);
+            venta.idPuesto = auditoriaDesde(usuarioId, puestoId).puestoId;
+
             venta.id = await InsertVenta(connection,venta);
 
             //insertamos los datos del pago de la venta
@@ -386,6 +397,7 @@ class VentasRepository{
                     total: venta.total,
                     idCaja: venta.idCaja,
                     idCliente: venta.cliente.id,
+                    idVendedor: venta.idVendedor,
                     items: venta.detalles.length,
                     medios: (venta.detallePago ?? [])
                         .filter(d => d.monto > 0)
@@ -522,6 +534,58 @@ class VentasRepository{
 
             await connection.commit();
             return { ok: true, idVenta, idCliente: idClienteNuevo };
+
+        } catch (error:any) {
+            await connection.rollback();
+            throw error;
+        } finally {
+            connection.release();
+        }
+    }
+
+    // Corrige el vendedor de una venta ya registrada (handoff_ventas_por_vendedor §2.7). No mueve plata,
+    // por eso se permite con la caja cerrada. El permiso lo valida la ruta.
+    async CambiarVendedor(idVenta:number, idVendedor:any, auditoria: Auditoria){
+        const rechazo = (mensaje:string, status:number) =>
+            new AppError(CodigoError.VALIDACION, mensaje, status, { modulo: 'ventasRepository.CambiarVendedor', idVenta });
+        const noExiste = () => new AppError(CodigoError.NOT_FOUND, 'La venta no existe.', 404,
+            { modulo: 'ventasRepository.CambiarVendedor', idVenta });
+
+        if (!Number.isInteger(idVenta) || idVenta <= 0) throw noExiste();
+        const nuevo = Number(idVendedor);
+
+        const connection = await db.getConnection();
+
+        try {
+            await connection.beginTransaction();
+
+            const [ventaRows] = await connection.query(
+                "SELECT idVendedor, fechaBaja FROM ventas WHERE id = ? FOR UPDATE", [idVenta]);
+            const venta = (ventaRows as any[])[0];
+            if (!venta) throw noExiste();
+            if (venta.fechaBaja !== null) throw rechazo('La venta está anulada.', 409);
+
+            const [usuarioRows] = Number.isInteger(nuevo) && nuevo > 0
+                ? await connection.query("SELECT nombre FROM usuarios WHERE id = ? AND fechaBaja IS NULL", [nuevo])
+                : [[]];
+            const usuario = (usuarioRows as any[])[0];
+            if (!usuario) throw rechazo('El vendedor no es válido.', 400);
+
+            if (venta.idVendedor !== nuevo) {
+                await connection.query("UPDATE ventas SET idVendedor = ? WHERE id = ?", [nuevo, idVenta]);
+                await EventosRepo.Registrar(connection, {
+                    accion: 'VENTA_CAMBIAR_VENDEDOR',
+                    entidad: 'ventas',
+                    entidadId: idVenta,
+                    datosAntes: { idVendedor: venta.idVendedor },
+                    datosDespues: { idVendedor: nuevo },
+                    descripcion: `Venta #${idVenta}: vendedor cambiado a ${usuario.nombre}`,
+                    auditoria,
+                });
+            }
+
+            await connection.commit();
+            return { ok: true, idVenta, idVendedor: nuevo, vendedor: usuario.nombre };
 
         } catch (error:any) {
             await connection.rollback();
@@ -831,13 +895,16 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<{query:string, 
                 " vfac.cae, vfac.caeVto, vfac.ticket, vfac.tipoFactura, vfac.neto, vfac.iva, vfac.dni, vfac.tipoDni, vfac.ptoVenta, vfac.condReceptor, " + //Factura
                 " vfac.receptorNombre, vfac.receptorDireccion, " + //Receptor congelado al emitir (ver migracion 20260728100000)
                 " COALESCE(cli.nombre, 'ELIMINADO') cliente, cli.razonSocial clienteRazonSocial, cli.direccion clienteDireccion, cli.telefono clienteTelefono, " +
-                " lp.nombre nombreLista " + //Lista de precios aplicada (handoff_multiprecio_venta_sonnet Fase 4); null si la venta no usó lista (flag off)
+                " lp.nombre nombreLista, " + //Lista de precios aplicada (handoff_multiprecio_venta_sonnet Fase 4); null si la venta no usó lista (flag off)
+                " uv.nombre vendedor, COALESCE(pu.nombre, pu.hostname) puesto " +
                 selectAcreditado +
                 " FROM ventas v " +
                 " INNER JOIN ventas_pago vpag ON vpag.idVenta = v.id " +
                 " LEFT JOIN ventas_factura vfac ON vfac.idVenta = v.id " +
                 " LEFT JOIN clientes cli ON cli.id = v.idCliente " +
                 " LEFT JOIN listas_precio lp ON lp.id = v.idLista " +
+                " LEFT JOIN usuarios uv ON uv.id = v.idVendedor " +
+                " LEFT JOIN puestos pu ON pu.id = v.idPuesto " +
                 joinAcreditado +
                 " WHERE 1 = 1 " +
                 filtro +
@@ -853,6 +920,23 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<{query:string, 
 }
 
 //#region INSERT
+
+// Vendedor de una venta nueva. NUNCA lanza por el valor recibido (handoff_ventas_por_vendedor §2.8): en
+// "Finalizar y Facturar" el CAE ya está emitido cuando llega la venta. Con la opción activa se acepta cualquier
+// usuario existente (activo o de baja); si no, el logueado; si tampoco existe, null.
+async function ResolverVendedor(connection, activo:boolean, recibido:any, idLogueado:number | null): Promise<number | null> {
+    const existe = async (id:number) => {
+        if (!Number.isInteger(id) || id <= 0) return false;
+        const [rows] = await connection.query('SELECT 1 FROM usuarios WHERE id = ?', [id]);
+        return (rows as any[]).length > 0;
+    };
+
+    if (activo && recibido != null) {
+        if (await existe(Number(recibido))) return Number(recibido);
+        logger.warn({ type: 'VENTA_WARN', message: `Venta: se descartó el vendedor recibido (${String(recibido).slice(0, 20)}): no existe.`, modulo: 'ventasRepository' });
+    }
+    return idLogueado != null && await existe(idLogueado) ? idLogueado : null;
+}
 
 // Lectura simple usada para la idempotencia de Agregar() -- ver
 // 20260922120000_ventas_idempotency_key.js. undefined si no hay venta con esa clave.
@@ -870,10 +954,11 @@ async function InsertVenta(connection, venta):Promise<number>{
         // reloj de la PC del puesto (el informe 3.4-0 encontró 28 ventas con hora posterior a su propio pago).
         // El usuario no elige la fecha de la venta en ningún lado: siempre es "ahora". Si el front sigue
         // mandando venta.fecha / venta.hora, se ignoran.
-        const consulta = " INSERT INTO ventas(idCaja, idCliente, fecha, hora, total, idLista, idempotencyKey) " +
-                         " VALUES(?, ?, CURDATE(), DATE_FORMAT(NOW(), '%H:%i:%s'), ?, ?, ?) ";
+        const consulta = " INSERT INTO ventas(idCaja, idCliente, fecha, hora, total, idLista, idempotencyKey, idVendedor, idPuesto) " +
+                         " VALUES(?, ?, CURDATE(), DATE_FORMAT(NOW(), '%H:%i:%s'), ?, ?, ?, ?, ?) ";
 
-        const parametros = [venta.idCaja, venta.cliente.id, venta.total, venta.idLista ?? null, venta.idempotencyKey ?? null];
+        const parametros = [venta.idCaja, venta.cliente.id, venta.total, venta.idLista ?? null, venta.idempotencyKey ?? null,
+                            venta.idVendedor, venta.idPuesto];
         const [resultado] = await connection.query(consulta, parametros) as [ResultSetHeader, any];
         return resultado.insertId;
 
