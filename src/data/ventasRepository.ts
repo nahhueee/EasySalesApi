@@ -867,6 +867,14 @@ async function ObtenerQuery(filtros:any,esTotal:boolean):Promise<{query:string, 
         if (filtros.estado == "Anuladas")
             filtro += " AND v.fechaBaja IS NOT NULL";
 
+        //Por medio de pago (handoff_filtro_tipo_pago): cuenta el pago del momento de la venta, igual que los totales
+        //del resumen (un cobro posterior de fiado no). EXISTS para que una venta combinada no salga dos veces.
+        const idTipoPago = Number(filtros.idTipoPago);
+        if (Number.isInteger(idTipoPago) && idTipoPago > 0){
+            filtro += " AND EXISTS (SELECT 1 FROM ventas_pagos_detalle ftp WHERE ftp.idVenta = v.id AND ftp.idTPago = ? AND COALESCE(ftp.origen, 'venta') = 'venta')";
+            params.push(idTipoPago);
+        }
+
         //Filtro puntual por venta (drill-down desde la pantalla de cuenta corriente).
         //Parametrizado a diferencia del resto de los filtros de esta función.
         if (filtros.idVenta){
