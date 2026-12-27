@@ -28,10 +28,3 @@ PARA CLAUDE, cuando te pida "traducime el changelog pendiente" antes de un relea
 No edites este archivo vos mismo salvo que te lo pida explícitamente — el que lo
 vacía y archiva en CHANGELOG.md es el script de release (build-changelog.js).
 -->
-- [mejora] heartbeat manda a adminserver la lista de puestos (nombre, so, version de front, ultimo visto) para soporte
-
-- [mejora] ventas por vendedor y por puesto: preferencia para registrar el vendedor en cada venta (F11), corrección posterior y pestaña Vendedores en el resumen de caja
-
-- [mejora] estadísticas: ventas por vendedor y por puesto de un período
-
-- [mejora] resumen de caja: filtrar las ventas por tipo de pago

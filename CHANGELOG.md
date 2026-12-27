@@ -118,3 +118,11 @@ _(sin entradas registradas para esta versión)_
 **Mejoras**
 - impresora A4 para facturas y NC: columnas impresoraA4/destinoFactura, ruteo Ticket/A4/Preguntar en imprimir-pdf, imprimir-pdf-nota-credito e imprimir-resumen-caja (A4 va a la impresora A4; sin ella 400)
 
+## 2.9.8 — 2026-12-27
+
+**Mejoras**
+- heartbeat manda a adminserver la lista de puestos (nombre, so, version de front, ultimo visto) para soporte
+- ventas por vendedor y por puesto: preferencia para registrar el vendedor en cada venta (F11), corrección posterior y pestaña Vendedores en el resumen de caja
+- estadísticas: ventas por vendedor y por puesto de un período
+- resumen de caja: filtrar las ventas por tipo de pago
+
