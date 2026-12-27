@@ -30,3 +30,5 @@ vacía y archiva en CHANGELOG.md es el script de release (build-changelog.js).
 -->
 
 - [mejora] ventas por vendedor y por puesto: preferencia para registrar el vendedor en cada venta (F11), corrección posterior y pestaña Vendedores en el resumen de caja
+
+- [mejora] estadísticas: ventas por vendedor y por puesto de un período

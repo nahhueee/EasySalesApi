@@ -1,4 +1,4 @@
-// Ventas por vendedor y por puesto (documentos/handoff_ventas_por_vendedor.md, PR A: CA-01 a CA-12).
+// Ventas por vendedor y por puesto (documentos/handoff_ventas_por_vendedor.md, PR A: CA-01 a CA-12; PR B: CA-13 y CA-14).
 // Cada test de totales crea su propia caja: la base se comparte con el resto de la suite.
 import knexLib, { Knex } from 'knex';
 import path from 'path';
@@ -311,5 +311,57 @@ describe('listado', () => {
     const { nombre } = await q1('SELECT nombre FROM usuarios WHERE id = ?', [ADMIN]);
     expect(de(conDato)).toMatchObject({ idVendedor: ADMIN, vendedor: nombre, puesto: 'PC-B' });
     expect(de(sinDato)).toMatchObject({ idVendedor: null, vendedor: null, puesto: null });
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('período', () => {
+  afterAll(apagar);
+
+  const URL = '/estadisticas/ventas-por-vendedor';
+  const periodo = async (desde: string, hasta: string) => {
+    const res = await api.get(`${URL}?desde=${desde}&hasta=${hasta}`);
+    expect(res.status).toBe(200);
+    return res.body;
+  };
+
+  test('CA-13 reporte por período', async () => {
+    await activar();
+    const [cajaA, cajaB] = [await crearCaja(), await crearCaja()];
+    const venderEl = async (fecha: string, monto: number, idCaja: number) => {
+      const id = await vender(monto, { idCaja, idVendedor: EMPLEADO });
+      await q('UPDATE ventas SET fecha = ? WHERE id = ?', [fecha, id]);
+      return id;
+    };
+    await venderEl('2020-03-10', 1000, cajaA);
+    await venderEl('2020-03-31', 500, cajaB);
+    const febrero = await venderEl('2020-02-20', 700, cajaA);
+    const nc = await notaCredito(febrero, 100, 1);
+    await q("UPDATE notas_credito SET fecha = '2020-03-31 23:30:00' WHERE id = ?", [nc]);
+
+    const marzo = await periodo('2020-03-01', '2020-03-31');
+    expect(marzo.vendedores).toEqual([expect.objectContaining(
+      { idVendedor: EMPLEADO, cantidadVentas: 2, vendido: 1500, notasCredito: 100, neto: 1400 })]);
+    expect(marzo.totales).toMatchObject({ cantidadVentas: 2, vendido: 1500, notasCredito: 100, neto: 1400 });
+
+    const feb = await periodo('2020-02-01', '2020-02-29');
+    expect(feb.vendedores).toEqual([expect.objectContaining(
+      { idVendedor: EMPLEADO, vendido: 700, notasCredito: 0, neto: 700 })]);
+  });
+
+  test('CA-14 período: permisos y validación', async () => {
+    const rango = '?desde=2020-03-01&hasta=2020-03-31';
+    const casos: [string, number, number][] = [
+      // query, usuario, status
+      [rango, EMPLEADO, 403],
+      ['?hasta=2020-03-31', ADMIN, 400],
+      ['?desde=2020-13-01&hasta=2020-03-31', ADMIN, 400],
+      ['?desde=2020-03-31&hasta=2020-03-01', ADMIN, 400],
+    ];
+    for (const [query, usuario, status] of casos) {
+      const res = await api.get(URL + query, usuario);
+      expect(res.status).toBe(status);
+      expect(res.body.code).toBe('VALIDACION');
+    }
   });
 });

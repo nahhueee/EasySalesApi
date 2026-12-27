@@ -281,15 +281,19 @@ class ResumenCajaService {
         }
     }
 
-    // Ventas de una caja agrupadas por vendedor y por puesto (handoff_ventas_por_vendedor §4.1). Va aparte de
+    // Ventas de una caja o de un período agrupadas por vendedor y por puesto (handoff_ventas_por_vendedor §4). Va aparte de
     // Calcular() a propósito: esa salida se congela en cajas_cierres y el vendedor se puede corregir después.
     // Usa las mismas condiciones (VENTA_CUENTA, VPD_VENTA) para que los totales coincidan con el resumen.
-    async VentasPorVendedor(filtro: { idCaja: number }) {
+    async VentasPorVendedor(filtro: { idCaja: number } | { desde: string, hasta: string }) {
         const conn = await db.getConnection();
 
         try {
-            const donde = 'v.idCaja = ?';
-            const params = [filtro.idCaja];
+            // Por período, la NC descuenta en SU fecha y no en la de la venta (§2.6): una devolución no cambia un
+            // mes ya liquidado. nc.fecha es DATETIME, por eso el tope es "antes del día siguiente" y no BETWEEN.
+            const porCaja = 'idCaja' in filtro;
+            const dondeVentas = porCaja ? 'v.idCaja = ?' : 'v.fecha BETWEEN ? AND ?';
+            const dondeNotas = porCaja ? 'v.idCaja = ?' : 'nc.fecha >= ? AND nc.fecha < ? + INTERVAL 1 DAY';
+            const params = 'idCaja' in filtro ? [filtro.idCaja] : [filtro.desde, filtro.hasta];
 
             // Las ventas y las NC van en consultas separadas: en una sola con JOIN se duplican los montos.
             const agrupar = async (columna: 'idVendedor' | 'idPuesto') => {
@@ -299,14 +303,14 @@ class ResumenCajaService {
                      FROM (SELECT v.id, v.${columna} AS clave, COALESCE(v.total, 0) AS total,
                                   COALESCE(SUM(CASE WHEN ${VPD_VENTA} THEN vpd.monto END), 0) AS pagado
                            FROM ventas v LEFT JOIN ventas_pagos_detalle vpd ON vpd.idVenta = v.id
-                           WHERE ${donde} AND ${VENTA_CUENTA}
+                           WHERE ${dondeVentas} AND ${VENTA_CUENTA}
                            GROUP BY v.id, v.${columna}, v.total) t
                      GROUP BY t.clave`, params
                 ) as [any[], any];
                 const [notas] = await conn.query(
                     `SELECT v.${columna} AS clave, COALESCE(SUM(nc.total), 0) AS notasCredito
                      FROM notas_credito nc INNER JOIN ventas v ON v.id = nc.idVenta
-                     WHERE ${donde} GROUP BY v.${columna}`, params
+                     WHERE ${dondeNotas} GROUP BY v.${columna}`, params
                 ) as [any[], any];
 
                 const filas = new Map<any, any>();
