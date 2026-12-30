@@ -5,6 +5,24 @@ import fs from 'fs';
 import axios from 'axios';
 import { AppError } from '../logger/AppError';
 import { CodigoError } from '../logger/CodigosError';
+import { LeerTerminalLocal, RutaTerminalJson } from './terminalService';
+
+// Sucursal (terminal) de un comercio, como la informa AdminServer.
+export interface TerminalComercio {
+    terminal: string;
+    nombre: string | null;
+    habilitado: number | boolean;
+    ultimoHeartbeat?: string | null;
+    vivaEnOtraPc: boolean;
+}
+
+export interface EleccionTerminal {
+    dni?: string;
+    terminal?: string;
+    confirmaReemplazo?: boolean;
+    nueva?: boolean;
+    nombre?: string;
+}
 
 class AdminService{
     async ObtenerVersionWeb() {
@@ -44,6 +62,27 @@ class AdminService{
             return { existe:false };
         }
 
+        const terminalLocal = LeerTerminalLocal();
+
+        // PC sin terminal.json de un comercio que ya tiene terminales: elige el usuario.
+        // No se escribe nada hasta que elija (handoff multisucursal §4).
+        if (!terminalLocal) {
+            const terminales = await this.ObtenerTerminales(dni);
+            if (terminales.length > 0) {
+                return {
+                    existe: true,
+                    cliente: cliente.nombre,
+                    requiereEleccion: true,
+                    terminales: terminales.map(t => ({
+                        terminal: t.terminal,
+                        nombre: t.nombre,
+                        habilitado: !!t.habilitado,
+                        vivaEnOtraPc: t.vivaEnOtraPc
+                    }))
+                };
+            }
+        }
+
         const appCliente = await this.ObtenerAppCliente(dni);
 
        if (!EsTerminalValida(appCliente?.terminal)) {
@@ -56,16 +95,90 @@ class AdminService{
         }
 
         // Aseguramos consistencia local
-        if (!ExisteTerminalValida()) {
+        if (!terminalLocal) {
             GuardarTerminalLocal(appCliente.terminal);
         }
-        
+
+        // Con varias sucursales, el estado que vale es el de la de ESTA PC, no el de la primera.
+        const propia = terminalLocal ? await this.BuscarTerminalPropia(dni, terminalLocal) : undefined;
+
         return {
             existe: true,
             cliente: appCliente.cliente,
-            habilitado: appCliente.habilitado,
-            terminal: appCliente.terminal
+            habilitado: propia ? propia.habilitado : appCliente.habilitado,
+            terminal: propia ? propia.terminal : appCliente.terminal
         };
+    }
+
+    // Asigna esta PC a una sucursal existente, o crea una nueva.
+    async ElegirTerminal(datos: EleccionTerminal) {
+        const contexto = { modulo: 'AdminService', metodo: 'ElegirTerminal' };
+        const dni = String(datos.dni ?? '').trim();
+        if (!/^\d+$/.test(dni)) {
+            throw new AppError(CodigoError.VALIDACION, 'El DNI no es válido', 400, contexto);
+        }
+        if (LeerTerminalLocal()) {
+            throw new AppError(CodigoError.TERMINAL_YA_ASIGNADA,
+                'Esta PC ya tiene una sucursal asignada. Para cambiarla hay que reinstalar.', 409, contexto);
+        }
+
+        if (datos.nueva) {
+            const creada = await this.GenerarSucursal(dni, datos.nombre ?? '');
+            GuardarTerminalLocal(creada.terminal);
+            return { terminal: creada.terminal, nombre: creada.nombre, habilitado: !!creada.habilitado };
+        }
+
+        const elegida = (await this.ObtenerTerminales(dni)).find(t => t.terminal === datos.terminal);
+        if (!elegida) {
+            throw new AppError(CodigoError.TERMINAL_AJENA, 'Esa sucursal no es de este cliente', 400, contexto);
+        }
+        if (elegida.vivaEnOtraPc && datos.confirmaReemplazo !== true) {
+            throw new AppError(CodigoError.TERMINAL_EN_USO, 'Esta sucursal está funcionando en otra PC', 409,
+                { ...contexto, ultimoHeartbeat: elegida.ultimoHeartbeat });
+        }
+
+        GuardarTerminalLocal(elegida.terminal);
+        return { terminal: elegida.terminal, nombre: elegida.nombre, habilitado: !!elegida.habilitado };
+    }
+
+    async ObtenerTerminales(dni:string): Promise<TerminalComercio[]> {
+        try {
+            const response = await axios.get(`${config.adminUrl}appscliente/terminales/${dni}/${config.idApp}`);
+            return response.data ?? [];
+        } catch (error) {
+            return mapAxiosError(error,'AdminService','ObtenerTerminales');
+        }
+    }
+
+    // Si no se puede consultar la lista, validar sigue como antes.
+    private async BuscarTerminalPropia(dni:string, terminal:string): Promise<TerminalComercio | undefined> {
+        try {
+            return (await this.ObtenerTerminales(dni)).find(t => t.terminal === terminal);
+        } catch {
+            return undefined;
+        }
+    }
+
+    private async GenerarSucursal(dni:string, nombre:string) {
+        const contexto = { modulo: 'AdminService', metodo: 'GenerarSucursal' };
+        let creada: any;
+        try {
+            creada = (await axios.post(`${config.adminUrl}appscliente/generar`,
+                { dni, idApp: config.idApp, nueva: true, nombre })).data;
+        } catch (error:any) {
+            // Un 400 de AdminServer es un motivo para el usuario (nombre repetido, etc.), no una falla.
+            const data = error.response?.data;
+            if (error.response?.status === 400 && data?.code) {
+                const codigo = (CodigoError as any)[data.code] ?? CodigoError.VALIDACION;
+                throw new AppError(codigo, data.message, 400, contexto);
+            }
+            return mapAxiosError(error,'AdminService','GenerarSucursal');
+        }
+
+        if (!EsTerminalValida(creada?.terminal)) {
+            throw new AppError(CodigoError.APPCLIENTE_CREACION_ERROR, 'No se pudo crear la sucursal', 500, contexto);
+        }
+        return creada;
     }
 
     async ObtenerAppCliente(dni:string){
@@ -117,19 +230,21 @@ class AdminService{
         try {
 
             const response = await axios.get(`${config.adminUrl}clientes/obtener/${DNI}`);
-            return !!response.data;
+            return response.data || null;
 
         } catch (error) {
             mapAxiosError(error,'AdminService','VerificarExistenciaCliente');
         }
     }
 
-    async SubirBackup(backupPath:string, DNI:string){
+    async SubirBackup(backupPath:string, DNI:string, terminal?:string | null){
         try {
             const formData = new FormData();
-            formData.append("backup", fs.createReadStream(backupPath));
+            // Los campos van antes que el archivo
             formData.append("app", config.idApp); // aplicacion
             formData.append("dni", DNI); // usuario
+            if (terminal) formData.append("terminal", terminal); // sucursal
+            formData.append("backup", fs.createReadStream(backupPath));
 
             const headers = formData.getHeaders();
             const response = await axios.post(`${config.adminUrl}backups/upload`, formData, {
@@ -163,29 +278,8 @@ function ObtenerVersionVacia() {
     };
 }
 
-function ExisteTerminalValida(): boolean {
-    try {
-        const ROOT_DIR = process.cwd();
-        const TERMINAL_FILE = path.join(ROOT_DIR, 'terminal.json');
-        
-        if (!fs.existsSync(TERMINAL_FILE)) return false;
-
-        const raw = fs.readFileSync(TERMINAL_FILE, 'utf-8');
-        if (!raw || raw.trim().length === 0) return false;
-
-        const data = JSON.parse(raw);
-        if (!data?.terminal) return false;
-
-        return true;
-
-    } catch {
-        return false;
-    }
-}
-
 function ObtenerTerminalLocal(): string | null {
-    const ROOT_DIR = process.cwd();
-    const TERMINAL_FILE = path.join(ROOT_DIR, 'terminal.json');
+    const TERMINAL_FILE = RutaTerminalJson();
 
     if (!fs.existsSync(TERMINAL_FILE)) throw new Error("No se ecuentra archivo terminal.json");
 
@@ -194,17 +288,18 @@ function ObtenerTerminalLocal(): string | null {
 }
 
 function GuardarTerminalLocal(terminal: string) {
-    const ROOT_DIR = process.cwd();
+    const TERMINAL_FILE = RutaTerminalJson();
 
     const data = {
         terminal,
         fechaRegistro: new Date().toISOString()
     };
 
-    fs.writeFileSync(path.join(ROOT_DIR, 'terminal.json'), JSON.stringify(data, null, 2));
+    fs.mkdirSync(path.dirname(TERMINAL_FILE), { recursive: true });
+    fs.writeFileSync(TERMINAL_FILE, JSON.stringify(data, null, 2));
 }
 
-function mapAxiosError(error:any, modulo:string, metodo:string){
+function mapAxiosError(error:any, modulo:string, metodo:string): never {
    throw new AppError(
       CodigoError.ADMIN_SERVER_ERROR,
       'Error al comunicarse con AdminServer',

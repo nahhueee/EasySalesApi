@@ -18,6 +18,20 @@ export enum CodigoError {
    */
   TERMINAL_NO_ENCONTRADA = 'TERMINAL_NO_ENCONTRADA',
 
+  // ── Sucursales (elegir / crear terminal) ──────────────────────────────────
+  // Reglas de negocio esperadas, las ve el usuario en pantalla. Severidad: BAJA.
+
+  /** La terminal elegida no es de ese DNI. */
+  TERMINAL_AJENA = 'TERMINAL_AJENA',
+  /** La sucursal elegida tiene actividad en otra PC y falta confirmar el reemplazo. */
+  TERMINAL_EN_USO = 'TERMINAL_EN_USO',
+  /** Esta PC ya tiene una sucursal asignada: para cambiarla hay que reinstalar. */
+  TERMINAL_YA_ASIGNADA = 'TERMINAL_YA_ASIGNADA',
+  /** Ya existe una sucursal con ese nombre. */
+  NOMBRE_DUPLICADO = 'NOMBRE_DUPLICADO',
+  /** Nombre de sucursal vacío o demasiado largo. */
+  NOMBRE_INVALIDO = 'NOMBRE_INVALIDO',
+
   /**
    * La terminal está bloqueada (habilitado = false) en AdminServer.
    * Severidad: BAJA — estado intencional, el operador lo controla.
@@ -263,6 +277,11 @@ export const SEVERIDAD: Record<CodigoError, Severidad> = {
   // HTTP / dominio
   [CodigoError.VALIDACION]:                'BAJA',
   [CodigoError.TERMINAL_NO_ENCONTRADA]:    'BAJA',
+  [CodigoError.TERMINAL_AJENA]:            'BAJA',
+  [CodigoError.TERMINAL_EN_USO]:           'BAJA',
+  [CodigoError.TERMINAL_YA_ASIGNADA]:      'BAJA',
+  [CodigoError.NOMBRE_DUPLICADO]:          'BAJA',
+  [CodigoError.NOMBRE_INVALIDO]:           'BAJA',
   [CodigoError.AUTH_NO_HABILITADO]:        'BAJA',
   [CodigoError.LOGIN_INVALIDO]:            'BAJA',
   [CodigoError.ULTIMO_ADMINISTRADOR]:      'BAJA',

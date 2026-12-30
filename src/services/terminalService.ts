@@ -25,6 +25,24 @@ import { AdminServ } from './adminService';
  * recuperación es una visita presencial a cada comercio.
  * Detalle completo en architecture.md §9.5 y §16.7.
  */
+// Ubicación de terminal.json. En test va a test/tmp/ para no pisar el de la carpeta de desarrollo;
+// en producción no cambia (ver el aviso de la clase: no moverlo ni renombrarlo).
+export function RutaTerminalJson(): string {
+  return process.env.NODE_ENV === 'test'
+    ? path.join(process.cwd(), 'test', 'tmp', 'terminal.json')
+    : path.join(process.cwd(), 'terminal.json');
+}
+
+// Terminal de esta instalación, o null si no hay un terminal.json válido.
+export function LeerTerminalLocal(): string | null {
+  try {
+    const data = JSON.parse(fs.readFileSync(RutaTerminalJson(), 'utf-8'));
+    return data?.terminal || null;
+  } catch {
+    return null;
+  }
+}
+
 class TerminalService {
 
   private terminalCache: string = "";
@@ -34,8 +52,7 @@ class TerminalService {
 
     if (this.terminalCache) return this.terminalCache;
 
-    const ROOT_DIR = process.cwd();
-    const TERMINAL_FILE = path.join(ROOT_DIR, 'terminal.json');
+    const TERMINAL_FILE = RutaTerminalJson();
 
     //Si no existe el usuario aun no se autentico
     if (!fs.existsSync(TERMINAL_FILE)) {

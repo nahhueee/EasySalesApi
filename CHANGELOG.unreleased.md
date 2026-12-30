@@ -28,3 +28,4 @@ PARA CLAUDE, cuando te pida "traducime el changelog pendiente" antes de un relea
 No edites este archivo vos mismo salvo que te lo pida explícitamente — el que lo
 vacía y archiva en CHANGELOG.md es el script de release (build-changelog.js).
 -->
+- [mejora] multisucursal: un comercio puede instalar EasySales en más de una sucursal; al instalar se elige la sucursal o se crea una nueva, y cada una tiene sus propios backups

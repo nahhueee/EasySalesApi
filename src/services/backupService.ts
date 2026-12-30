@@ -18,6 +18,7 @@
 import { ParametrosRepo } from '../data/parametrosRepository';
 import { BackupsRepo } from '../data/backupsRepository';
 import { AdminServ } from '../services/adminService';
+import { LeerTerminalLocal } from '../services/terminalService';
 import { logger } from '../logger/logger';
 import { CodigoError } from '../logger/CodigosError';
 import config from '../conf/app.config';
@@ -146,7 +147,8 @@ class BackupsService {
 
         logger.info({ type: 'BACKUP_INFO', message: 'Iniciando proceso de respaldo.', modulo: 'backupService' });
 
-        const fileName   = `${dniCliente}_${moment().format('DD-MM-YYYY')}.sql`;
+        const terminal = LeerTerminalLocal();
+        const { archivo: fileName, registro } = NombresDeBackup(dniCliente, terminal);
         const backupPath = path.join(__dirname, '../upload/', fileName);
 
         // Elimina versión anterior del mismo día si existe
@@ -165,7 +167,7 @@ class BackupsService {
 
         let resultado: string | null;
         try {
-            resultado = await AdminServ.SubirBackup(backupPath, dniCliente);
+            resultado = await AdminServ.SubirBackup(backupPath, dniCliente, terminal);
         } catch (error: any) {
             // Distinguimos de un fallo de generación: el archivo local existe,
             // lo que falló es la subida a AdminServer (red, servidor caído, etc.).
@@ -184,7 +186,7 @@ class BackupsService {
         }
 
         if (resultado === 'OK') {
-            await BackupsRepo.Agregar(fileName);
+            await BackupsRepo.Agregar(registro);
             await eliminarArchivo(backupPath);
             await EscribirEstadoBackup(true);
             logger.info({ type: 'BACKUP_INFO', message: `Backup subido correctamente: ${fileName}`, modulo: 'backupService' });
@@ -195,6 +197,20 @@ class BackupsService {
             return mantenerCopiaCliente ? 'OK' : 'ERROR_UPLOAD';
         }
     }
+}
+
+/**
+ * `archivo`: el .sql que se sube. Lleva la terminal para que dos sucursales del
+ * mismo DNI no se pisen; sin terminal.json es el nombre de siempre.
+ * `registro`: lo que se anota en la tabla local `backups` (nombre varchar(30)).
+ * Ahí la terminal sobra (la base es de una sola) y con ella no entra.
+ */
+export function NombresDeBackup(dni: string, terminal: string | null): { archivo: string; registro: string } {
+    const fecha = moment().format('DD-MM-YYYY');
+    return {
+        archivo:  `${[dni, terminal, fecha].filter(Boolean).join('_')}.sql`,
+        registro: `${dni}_${fecha}.sql`,
+    };
 }
 
 async function eliminarArchivo(filePath: string): Promise<void> {
